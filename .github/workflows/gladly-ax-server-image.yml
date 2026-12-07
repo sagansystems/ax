@@ -29,7 +29,8 @@ jobs:
     name: build ax-server image
     runs-on: ubuntu-latest
     outputs:
-      image: ${{ steps.ko.outputs.image }}
+      # the full image reference contains a secret's value (the Docker Hub user), so Actions drops it as an output
+      digest: ${{ steps.ko.outputs.digest }}
       tag: ${{ steps.ko.outputs.tag }}
     env:
       PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
@@ -133,7 +134,7 @@ jobs:
             --image-annotation="org.opencontainers.image.revision=${AX_COMMIT}" \
             --image-annotation="${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
             ./cmd/ax-server)
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "digest=${image##*@}" >> "$GITHUB_OUTPUT"
           echo "tag=${AX_TAG}" >> "$GITHUB_OUTPUT"
 
   # gladly-ax scripts/install-ax.sh finds the release whose notes name the ax-server digest the cluster runs
@@ -146,7 +147,7 @@ jobs:
     env:
       PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       AX_TAG: ${{ needs.build.outputs.tag }}
-      AX_SERVER_IMAGE: ${{ needs.build.outputs.image }}
+      AX_SERVER_DIGEST: ${{ needs.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -175,12 +176,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          digest="${AX_SERVER_IMAGE##*@}"
-          if [[ "${digest}" != sha256:* ]]; then
-            echo "::error::ko printed no digest for ax-server: ${AX_SERVER_IMAGE}"
+          if [[ "${AX_SERVER_DIGEST}" != sha256:* ]]; then
+            echo "::error::no ax-server digest from the build job: '${AX_SERVER_DIGEST}'"
             exit 1
           fi
-          notes="ax CLI built from ${GITHUB_SHA}, for ax-server image docker.io/sagan/ax-server:${AX_TAG} (${digest})."
+          notes="ax CLI built from ${GITHUB_SHA}, for ax-server image ${REGISTRY}/ax-server:${AX_TAG} (${AX_SERVER_DIGEST})."
           gh release create "cli-${AX_TAG}" "${DIST}"/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \

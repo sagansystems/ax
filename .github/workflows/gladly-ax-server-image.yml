@@ -158,14 +158,17 @@ jobs:
 
       - name: Build ax
         run: |
-          mkdir -p dist
+          # outside the checkout: untracked files make go stamp vcs.modified, and ax version prints -dirty
+          DIST="${RUNNER_TEMP}/dist"
+          echo "DIST=${DIST}" >> "$GITHUB_ENV"
+          mkdir -p "${DIST}"
           for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
             CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
-              go build -trimpath -ldflags="-s -w" -o "dist/ax-${target%/*}-${target#*/}" ./cmd/ax
+              go build -trimpath -ldflags="-s -w" -o "${DIST}/ax-${target%/*}-${target#*/}" ./cmd/ax
           done
-          (cd dist && sha256sum ax-* > SHA256SUMS)
-          cat dist/SHA256SUMS
-          "dist/ax-linux-amd64" version
+          (cd "${DIST}" && sha256sum ax-* > SHA256SUMS)
+          cat "${DIST}/SHA256SUMS"
+          "${DIST}/ax-linux-amd64" version
 
       - name: Publish release
         if: env.PUBLISH == 'true'
@@ -178,7 +181,7 @@ jobs:
             exit 1
           fi
           notes="ax CLI built from ${GITHUB_SHA}, for ax-server image docker.io/sagan/ax-server:${AX_TAG} (${digest})."
-          gh release create "cli-${AX_TAG}" dist/* \
+          gh release create "cli-${AX_TAG}" "${DIST}"/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --title "ax CLI ${AX_TAG}" \

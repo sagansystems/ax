@@ -28,6 +28,9 @@ jobs:
   build:
     name: build ax-server image
     runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.ko.outputs.image }}
+      tag: ${{ steps.ko.outputs.tag }}
     env:
       PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     steps:
@@ -115,11 +118,12 @@ jobs:
 
       # Kargo's NewestBuild reads the created annotation first, and ko copies the base image's
       - name: Build ax-server image
+        id: ko
         working-directory: ax
         run: |
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export SOURCE_DATE_EPOCH
-          KO_DOCKER_REPO="${REGISTRY}" ko build \
+          image=$(KO_DOCKER_REPO="${REGISTRY}" ko build \
             --push="${PUSH}" \
             --base-import-paths \
             --platform="${PLATFORMS}" \
@@ -128,4 +132,58 @@ jobs:
             --image-annotation="org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
             --image-annotation="org.opencontainers.image.revision=${AX_COMMIT}" \
             --image-annotation="${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
-            ./cmd/ax-server
+            ./cmd/ax-server)
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "tag=${AX_TAG}" >> "$GITHUB_OUTPUT"
+
+  # gladly-ax scripts/install-ax.sh finds the release whose notes name the ax-server digest the cluster runs
+  cli:
+    name: release ax CLI
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      AX_TAG: ${{ needs.build.outputs.tag }}
+      AX_SERVER_IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build ax
+        run: |
+          # outside the checkout: untracked files make go stamp vcs.modified, and ax version prints -dirty
+          DIST="${RUNNER_TEMP}/dist"
+          echo "DIST=${DIST}" >> "$GITHUB_ENV"
+          mkdir -p "${DIST}"
+          for target in darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+            CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" \
+              go build -trimpath -ldflags="-s -w" -o "${DIST}/ax-${target%/*}-${target#*/}" ./cmd/ax
+          done
+          (cd "${DIST}" && sha256sum ax-* > SHA256SUMS)
+          cat "${DIST}/SHA256SUMS"
+          "${DIST}/ax-linux-amd64" version
+
+      - name: Publish release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          digest="${AX_SERVER_IMAGE##*@}"
+          if [[ "${digest}" != sha256:* ]]; then
+            echo "::error::ko printed no digest for ax-server: ${AX_SERVER_IMAGE}"
+            exit 1
+          fi
+          notes="ax CLI built from ${GITHUB_SHA}, for ax-server image docker.io/sagan/ax-server:${AX_TAG} (${digest})."
+          gh release create "cli-${AX_TAG}" "${DIST}"/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "ax CLI ${AX_TAG}" \
+            --notes "${notes}" \
+            --latest

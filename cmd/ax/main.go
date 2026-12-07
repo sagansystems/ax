@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -64,7 +65,7 @@ func main() {
 	// Commands that don't require an AX server connection
 	switch cmd {
 	case "version":
-		fmt.Println("ax version v1alpha1")
+		fmt.Println(versionString())
 		return
 	case "help", "-h", "--help":
 		printUsage()
@@ -1200,4 +1201,32 @@ func escalateInterrupts(in <-chan os.Signal, window time.Duration, exit func()) 
 func stdinIsTerminal() bool {
 	fi, err := os.Stdin.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+func versionString() string {
+	v := "ax version v1alpha1"
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return v
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev == "" {
+		return v
+	}
+	if len(rev) > 8 {
+		rev = rev[:8]
+	}
+	if dirty {
+		rev += "-dirty"
+	}
+	return v + " " + rev
 }

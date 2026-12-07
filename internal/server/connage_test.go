@@ -36,7 +36,7 @@ import (
 // and returns its address and the client addresses that sent requests.
 func serveWithConnectionAge(t *testing.T, age server.ConnectionAge) (string, func() map[string]bool) {
 	t.Helper()
-	srv := server.NewServer(memory.NewStore(), newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(substratetest.NewServer(t)))
 
 	var mu sync.Mutex
 	clients := map[string]bool{}

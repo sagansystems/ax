@@ -31,11 +31,21 @@ import (
 	"github.com/google/ax/runner"
 )
 
+// Run links git-askpass to the running program, here the test binary. Package
+// runner answers under that name before main starts; if it ever does not,
+// fail git's prompt instead of running the tests again from inside a test.
+func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "git-askpass" {
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
 func TestRun_StartsTaskCommandWithInjectedEnv(t *testing.T) {
 	h := newHarness(t)
 	outFile := filepath.Join(t.TempDir(), "out.txt")
 	h.task.Spec.Env = []*v1alpha1.EnvVar{{Name: "DEMO_ENV", Value: "from-task"}}
-	h.task.Spec.Command = []string{"sh", "-c", `echo "$DEMO_ENV $AX_METADATA_URL $(pwd)" > ` + outFile}
+	h.task.Spec.Commands = []string{"sh", "-c", `echo "$DEMO_ENV $AX_METADATA_URL $(pwd)" > ` + outFile}
 
 	exit := h.runUntilCommandExits(t)
 	if exit.Err != nil || exit.ExitCode != 0 {
@@ -60,7 +70,7 @@ func TestRun_StartsTaskCommandWithInjectedEnv(t *testing.T) {
 
 func TestRun_ReportsCommandExitCode(t *testing.T) {
 	h := newHarness(t)
-	h.task.Spec.Command = []string{"sh", "-c", "exit 3"}
+	h.task.Spec.Commands = []string{"sh", "-c", "exit 3"}
 
 	exit := h.runUntilCommandExits(t)
 	if exit.ExitCode != 3 || exit.Err == nil {
@@ -70,7 +80,7 @@ func TestRun_ReportsCommandExitCode(t *testing.T) {
 
 func TestRun_KeepsServingAfterCommandExits(t *testing.T) {
 	h := newHarness(t)
-	h.task.Spec.Command = []string{"true"}
+	h.task.Spec.Commands = []string{"true"}
 
 	h.runUntilCommandExits(t)
 
@@ -93,7 +103,7 @@ func TestRun_KeepsServingAfterCommandExits(t *testing.T) {
 func TestRun_StopsRunningCommandOnCancel(t *testing.T) {
 	h := newHarness(t)
 	// A shell with a sleeping child: the whole process group must be stopped.
-	h.task.Spec.Command = []string{"sh", "-c", "sleep 30; sleep 30"}
+	h.task.Spec.Commands = []string{"sh", "-c", "sleep 30; sleep 30"}
 	h.start(t)
 
 	// Give the command a moment to start before cancelling.
@@ -118,6 +128,72 @@ func TestRun_WithoutCommandWaitsForContext(t *testing.T) {
 
 	h.cancel()
 	h.waitFinished(t, 5*time.Second)
+}
+
+// The runner points the CA variables at the bundle when it exists and has git
+// ask the runner for credentials, which are a placeholder, except where the
+// task sets the variable.
+func TestRun_SetsDefaultEnv(t *testing.T) {
+	bundle := filepath.Join(t.TempDir(), "trust-bundle.pem")
+	if err := os.WriteFile(bundle, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		caBundle string
+		env      []*v1alpha1.EnvVar
+		want     string // SSL_CERT_FILE, GIT_SSL_CAINFO, GIT_TERMINAL_PROMPT, git's password
+	}{
+		{name: "defaults", caBundle: bundle, want: bundle + "|" + bundle + "|0|password=ax-placeholder"},
+		{name: "bundle missing", caBundle: bundle + ".missing", want: "||0|password=ax-placeholder"},
+		{
+			name:     "set by the task",
+			caBundle: bundle,
+			env: []*v1alpha1.EnvVar{
+				{Name: "SSL_CERT_FILE", Value: "/task/ca.pem"},
+				{Name: "GIT_ASKPASS", Value: "true"}, // answers with nothing
+			},
+			want: "/task/ca.pem|" + bundle + "|0|password=",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, name := range []string{
+				"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO",
+				"GIT_ASKPASS", "GIT_TERMINAL_PROMPT",
+			} {
+				t.Setenv(name, "") // restores the variable when the test ends
+				os.Unsetenv(name)
+			}
+			h := newHarness(t)
+			// A link left by an earlier run is replaced.
+			if err := os.MkdirAll(workspace.AXDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("/stale", filepath.Join(workspace.AXDir, "git-askpass")); err != nil {
+				t.Fatal(err)
+			}
+			outFile := filepath.Join(t.TempDir(), "out.txt")
+			h.cfg.CABundle = tc.caBundle
+			h.task.Spec.Env = tc.env
+			h.task.Spec.Commands = []string{"sh", "-c", `echo "$SSL_CERT_FILE|$GIT_SSL_CAINFO|$GIT_TERMINAL_PROMPT|$(printf 'protocol=https\nhost=git.example\n\n' | git credential fill 2>/dev/null | grep password)" > ` + outFile}
+
+			if exit := h.runUntilCommandExits(t); exit.Err != nil {
+				t.Fatalf("unexpected exit: %+v", exit)
+			}
+			out, err := os.ReadFile(outFile)
+			if err != nil {
+				t.Fatalf("command did not write its output: %v", err)
+			}
+			got := strings.TrimSpace(string(out))
+			if got != tc.want {
+				t.Errorf("command's environment = %q, want %q", got, tc.want)
+			}
+			// ax ssh sessions get the runner's own environment, which must agree.
+			if caFile := strings.Split(tc.want, "|")[0]; os.Getenv("SSL_CERT_FILE") != caFile {
+				t.Errorf("runner's SSL_CERT_FILE = %q, want %q", os.Getenv("SSL_CERT_FILE"), caFile)
+			}
+		})
+	}
 }
 
 func TestRun_DefaultsWithoutTask(t *testing.T) {
@@ -167,8 +243,13 @@ func newHarness(t *testing.T) *harness {
 	workspace.AXDir = filepath.Join(dir, "ax")
 	t.Cleanup(func() { workspace.AXDir = origAXDir })
 
+	wsPath := filepath.Join(dir, "workspace")
+	origWSDir := runner.DefaultWorkspacePath
+	runner.DefaultWorkspacePath = wsPath
+	t.Cleanup(func() { runner.DefaultWorkspacePath = origWSDir })
+
 	h := &harness{
-		wsPath:   filepath.Join(dir, "workspace"),
+		wsPath:   wsPath,
 		finished: make(chan struct{}),
 		exited:   make(chan runner.CommandExit, 1),
 	}
@@ -180,6 +261,7 @@ func newHarness(t *testing.T) *harness {
 		Port:          freePort(t),
 		MetadataPort:  freePort(t),
 		Task:          h.task,
+		RunDir:        filepath.Join(dir, "run"),
 		OnCommandExit: func(e runner.CommandExit) { h.exited <- e },
 	}
 	return h
@@ -249,10 +331,12 @@ func TestRun_SetsUpBoundWorkspace(t *testing.T) {
 	root := t.TempDir()
 	codePath := filepath.Join(root, "code")
 	outFile := filepath.Join(root, "out.txt")
+	envFile := filepath.Join(root, "env.txt")
 
 	h.task.Spec.Workspace = &v1alpha1.WorkspaceRef{Name: "code", Path: codePath}
+	h.task.Spec.Env = []*v1alpha1.EnvVar{{Name: "AX_WORKSPACE", Value: "/set/by/the/task"}}
 	h.cfg.Workspace = &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "code"}, Spec: &v1alpha1.WorkspaceSpec{}}
-	h.task.Spec.Command = []string{"sh", "-c", "pwd > " + outFile}
+	h.task.Spec.Commands = []string{"sh", "-c", "pwd > " + outFile + ` && echo "$AX_WORKSPACE" > ` + envFile}
 
 	exit := h.runUntilCommandExits(t)
 	if exit.Err != nil || exit.ExitCode != 0 {
@@ -275,6 +359,15 @@ func TestRun_SetsUpBoundWorkspace(t *testing.T) {
 		t.Errorf("command cwd = %q, want workspace %q", strings.TrimSpace(string(out)), codePath)
 	}
 
+	// AX_WORKSPACE names the workspace, whatever the task's spec.env says.
+	if got, _ := os.ReadFile(envFile); strings.TrimSpace(string(got)) != codePath {
+		t.Errorf("command's AX_WORKSPACE = %q, want %q", strings.TrimSpace(string(got)), codePath)
+	}
+	// Setup and ax ssh sessions get the runner's own environment.
+	if got := os.Getenv("AX_WORKSPACE"); got != codePath {
+		t.Errorf("runner's AX_WORKSPACE = %q, want %q", got, codePath)
+	}
+
 	// Readiness reflects the workspace, and the metadata server serves it.
 	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/readyz", h.cfg.Port))
 	if err != nil {
@@ -295,74 +388,163 @@ func TestRun_SetsUpBoundWorkspace(t *testing.T) {
 	}
 }
 
-func TestRun_DefersSetupInGoldenBoot(t *testing.T) {
+func TestRun_SetupFailureAbortsBeforeStartingCommand(t *testing.T) {
 	h := newHarness(t)
-	sysDir := t.TempDir()
-	h.cfg.SystemInfoDir = sysDir
-	nameFile := filepath.Join(sysDir, "name")
-	if err := os.WriteFile(nameFile, []byte("5f0c-template-uid"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	h.task.Spec.Command = []string{"true"}
-	marker := filepath.Join(h.wsPath, ".ax", workspace.InitializedMarkerFilename)
+	ranMarker := filepath.Join(t.TempDir(), "command-ran")
 
-	h.start(t)
-	waitHealthy(t, h.cfg.Port)
-	select {
-	case e := <-h.exited:
-		t.Fatalf("command ran in the golden boot: %+v", e)
-	case <-time.After(1200 * time.Millisecond):
+	h.cfg.Workspace = &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws"},
+		Spec: &v1alpha1.WorkspaceSpec{
+			Setup: &v1alpha1.WorkspaceSetup{
+				Commands: []string{"echo setup-boom >&2 && exit 9"},
+			},
+		},
 	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
-		t.Errorf("setup marker written in the golden boot: %v", err)
+	h.task.Spec.Commands = []string{"sh", "-c", "touch " + ranMarker}
+
+	err := runner.Run(t.Context(), h.cfg)
+	if err == nil || !strings.Contains(err.Error(), "setup-boom") {
+		t.Fatalf("Run() = %v, want setup error containing %q", err, "setup-boom")
 	}
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/readyz", h.cfg.Port))
+	if _, statErr := os.Stat(ranMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("spec.command started despite workspace setup failure")
+	}
+}
+
+// pushYAML posts body to path on the runner's probe port and returns the status.
+func pushYAML(t *testing.T, port int, path, body string) int {
+	t.Helper()
+	resp, err := http.Post(fmt.Sprintf("http://127.0.0.1:%d%s", port, path), "application/yaml", strings.NewReader(body))
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("POST %s: %v", path, err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusOK {
-		t.Error("readyz = 200 in the golden boot, want not ready")
+	return resp.StatusCode
+}
+
+// waitWorkspaceCheck polls /readyz?check=workspace until it answers other than
+// 503 and returns that status.
+func waitWorkspaceCheck(t *testing.T, port int) int {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/readyz?check=workspace", port))
+		if err == nil {
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				return resp.StatusCode
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("workspace check never settled")
+	return 0
+}
+
+func newPushHarness(t *testing.T) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.cfg.Task = nil
+	h.cfg.AwaitPush = true
+	noDrop := false
+	h.cfg.DropPrivileges = &noDrop
+	return h
+}
+
+func TestRun_AwaitPushRunsPushedTask(t *testing.T) {
+	h := newPushHarness(t)
+	outFile := filepath.Join(t.TempDir(), "out.txt")
+	h.cfg.PrepareTask = func(task *v1alpha1.Task, ws *v1alpha1.Workspace) (*v1alpha1.Task, error) {
+		task.Spec.Env = append(task.Spec.Env, &v1alpha1.EnvVar{Name: "PREPARED", Value: ws.GetMetadata().GetName()})
+		return task, nil
+	}
+	h.start(t)
+	waitHealthy(t, h.cfg.Port)
+
+	// Substrate's WakeupProbe reads plain /readyz, which is ready while the
+	// runner waits for work.
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/readyz", h.cfg.Port))
+	if err != nil {
+		t.Fatalf("readyz: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("readyz while waiting = %d, want 200", resp.StatusCode)
 	}
 
-	// Substrate rewrites the file when it restores the snapshot as the task's actor.
-	if err := os.WriteFile(nameFile, []byte(h.task.Metadata.Name+"\n"), 0o644); err != nil {
-		t.Fatal(err)
+	body := fmt.Sprintf(`metadata: {atespace: default, name: pushed, uid: u1}
+spec:
+  workspace: {name: code, path: %q}
+  commands: [sh, -c, 'echo "$PREPARED" > %s']
+---
+metadata: {atespace: default, name: code}
+spec:
+  setup:
+    files: [{path: hello.txt, content: hi}]
+`, h.wsPath, outFile)
+	if code := pushYAML(t, h.cfg.Port, v1alpha1.RunnerTaskPath, body); code != http.StatusAccepted {
+		t.Fatalf("task push = %d, want 202", code)
 	}
 	if exit := h.waitExit(t); exit.Err != nil {
-		t.Fatalf("unexpected exit: %+v", exit)
+		t.Fatalf("pushed command failed: %+v", exit)
 	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Errorf("setup marker missing after restore: %v", err)
+	if out, _ := os.ReadFile(outFile); strings.TrimSpace(string(out)) != "code" {
+		t.Errorf("command saw PREPARED=%q, want code", out)
 	}
-}
-
-func TestRun_SetsUpWhenNameMatchesTask(t *testing.T) {
-	h := newHarness(t)
-	sysDir := t.TempDir()
-	h.cfg.SystemInfoDir = sysDir
-	if err := os.WriteFile(filepath.Join(sysDir, "name"), []byte(h.task.Metadata.Name), 0o644); err != nil {
-		t.Fatal(err)
+	if got, _ := os.ReadFile(filepath.Join(h.wsPath, "hello.txt")); string(got) != "hi" {
+		t.Errorf("hello.txt = %q, want the pushed workspace's file", got)
 	}
-	h.task.Spec.Command = []string{"true"}
-
-	if exit := h.runUntilCommandExits(t); exit.Err != nil {
-		t.Fatalf("unexpected exit: %+v", exit)
+	if code := waitWorkspaceCheck(t, h.cfg.Port); code != http.StatusOK {
+		t.Errorf("workspace check = %d, want 200", code)
 	}
-	if _, err := os.Stat(filepath.Join(h.wsPath, ".ax", workspace.InitializedMarkerFilename)); err != nil {
-		t.Errorf("setup marker missing: %v", err)
+	// ax-server repeats the push on every resume.
+	if code := pushYAML(t, h.cfg.Port, v1alpha1.RunnerTaskPath, body); code != http.StatusOK {
+		t.Errorf("repeated task push = %d, want 200", code)
 	}
 }
 
-func TestRun_GoldenBootStopsOnCancel(t *testing.T) {
-	h := newHarness(t)
-	sysDir := t.TempDir()
-	h.cfg.SystemInfoDir = sysDir
-	if err := os.WriteFile(filepath.Join(sysDir, "name"), []byte("5f0c-template-uid"), 0o644); err != nil {
+func TestRun_AwaitPushSetsUpPushedWorkspace(t *testing.T) {
+	for _, name := range []string{
+		"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "GIT_SSL_CAINFO",
+		"GIT_ASKPASS", "GIT_TERMINAL_PROMPT",
+	} {
+		t.Setenv(name, "") // restores the variable when the test ends
+	}
+	h := newPushHarness(t)
+	h.cfg.CABundle = filepath.Join(t.TempDir(), "trust-bundle.pem")
+	if err := os.WriteFile(h.cfg.CABundle, nil, 0600); err != nil {
 		t.Fatal(err)
 	}
 	h.start(t)
 	waitHealthy(t, h.cfg.Port)
-	h.cancel()
-	h.waitFinished(t, 5*time.Second)
+
+	body := "metadata: {atespace: default, name: code, uid: w1}\nspec:\n  setup:\n    files: [{path: hello.txt, content: hi}]\n    commands: ['echo \"$GIT_SSL_CAINFO|$GIT_ASKPASS|$AX_WORKSPACE\" > env.txt']\n"
+	if code := pushYAML(t, h.cfg.Port, v1alpha1.RunnerSetupPath, body); code != http.StatusAccepted {
+		t.Fatalf("setup push = %d, want 202", code)
+	}
+	if code := waitWorkspaceCheck(t, h.cfg.Port); code != http.StatusOK {
+		t.Fatalf("workspace check = %d, want 200", code)
+	}
+	if got, _ := os.ReadFile(filepath.Join(h.wsPath, "hello.txt")); string(got) != "hi" {
+		t.Errorf("hello.txt = %q, want the pushed workspace's file", got)
+	}
+	// Setup gets the same default environment as a task, and the workspace path.
+	want := h.cfg.CABundle + "|" + filepath.Join(workspace.AXDir, "git-askpass") + "|" + h.wsPath
+	if got, _ := os.ReadFile(filepath.Join(h.wsPath, "env.txt")); strings.TrimSpace(string(got)) != want {
+		t.Errorf("setup's environment = %q, want %q", strings.TrimSpace(string(got)), want)
+	}
+}
+
+func TestRun_AwaitPushReportsSetupFailure(t *testing.T) {
+	h := newPushHarness(t)
+	h.start(t)
+	waitHealthy(t, h.cfg.Port)
+
+	body := "metadata: {atespace: default, name: code, uid: w1}\nspec:\n  setup:\n    commands: ['exit 7']\n"
+	if code := pushYAML(t, h.cfg.Port, v1alpha1.RunnerSetupPath, body); code != http.StatusAccepted {
+		t.Fatalf("setup push = %d, want 202", code)
+	}
+	if code := waitWorkspaceCheck(t, h.cfg.Port); code != http.StatusInternalServerError {
+		t.Fatalf("workspace check = %d, want 500", code)
+	}
 }

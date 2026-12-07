@@ -15,18 +15,40 @@
 name: E2E
 
 on:
+  # Skip changes that can't affect the E2E result: docs, images, agent skills
+  # and repo settings. The nightly run below still covers main. E2E is not a
+  # required check; if it becomes one, replace paths-ignore with a job-level
+  # filter, or a skipped run leaves the required check pending forever.
   push:
-    branches: [ main ]
+    branches: [ main, 'release-[0-9]+.[0-9]+' ]
+    paths-ignore: &skip-paths
+    - '**.md'
+    - 'docs/**'
+    - 'assets/**'
+    - 'skills/**'
+    - '.agents/**'
+    - '.claude/**'
+    - 'LICENSE'
+    - '.github/CODEOWNERS'
+    - '.github/rulesets/**'
+    - '.github/workflows/rulesets.yml'
+    - 'hack/apply-rulesets.sh'
   pull_request:
-    branches: [ main ]
-  # Nightly run against Substrate main to catch incompatibilities with
-  # unreleased Substrate changes early. Never blocks PRs.
+    branches: [ main, 'release-[0-9]+.[0-9]+' ]
+    paths-ignore: *skip-paths
+  # Nightly run against the Substrate release in go.mod, so breakage from
+  # outside this repo (Kind, runner images, ghcr.io) shows up without a PR.
   schedule:
-  - cron: '0 6 * * *'  # every day at 06:00am UTC
+  - cron: '0 6 * * *'  # every day at 06:00 UTC
   workflow_dispatch:
     inputs:
       substrate_ref:
-        description: 'Substrate branch, tag, or commit to test against (default: version in go.mod)'
+        description: 'Substrate release tag to test against, vX.Y.Z or vX.Y.Z-rc.N (default: version in go.mod)'
+        required: false
+        default: ''
+        type: string
+      ax_version:
+        description: 'Published AX release tag to test via install.sh, e.g. v0.4.0 (default: latest release)'
         required: false
         default: ''
         type: string
@@ -36,15 +58,15 @@ permissions:
 
 jobs:
   e2e-kind:
-    name: E2E (Kind / Substrate ${{ github.event_name == 'schedule' && 'main' || inputs.substrate_ref || 'go.mod' }})
+    name: E2E (Kind / Substrate ${{ inputs.substrate_ref || 'go.mod' }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
     - name: Checkout AX
-      uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Set up Go
-      uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version-file: go.mod
 
@@ -53,40 +75,16 @@ jobs:
       with:
         install_only: true
 
-    # Substrate images for the go.mod version are built once and cached as the
-    # local registry's storage; later runs install them pre-built instead of
-    # compiling Substrate. The nightly and custom-ref runs build from source.
-    - name: Resolve Substrate image cache key
-      id: substrate
-      if: github.event_name != 'schedule' && inputs.substrate_ref == ''
-      run: |
-        echo "version=$(go list -m -f '{{.Version}}' go.ate.dev/substrate)" >> "${GITHUB_OUTPUT}"
-        echo "cache_dir=${GITHUB_WORKSPACE}/.tmp/substrate-registry" >> "${GITHUB_OUTPUT}"
-
-    - name: Restore Substrate image cache
-      id: substrate-cache
-      if: steps.substrate.outputs.version != ''
-      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-      with:
-        path: ${{ steps.substrate.outputs.cache_dir }}
-        key: substrate-images-${{ runner.os }}-${{ runner.arch }}-${{ steps.substrate.outputs.version }}
-
+    # Substrate is installed from the release's published images in
+    # ghcr.io/agent-substrate/substrate, never built. PRs and pushes test the
+    # release in go.mod, as does the nightly run; manual runs test the requested
+    # release tag.
     # The runner is discarded after the job, so the cluster is left running for
     # the diagnostics step below rather than cleaned up.
-    # PRs and pushes test the Substrate version in go.mod, so they are not
-    # blocked by unreleased changes on Substrate main. The nightly run tests
-    # main; manual runs test the requested ref (go.mod if empty).
     - name: Run Kind E2E suite
       env:
-        EVENT: ${{ github.event_name }}
         INPUT_REF: ${{ inputs.substrate_ref }}
-        SUBSTRATE_IMAGE_CACHE_DIR: ${{ steps.substrate.outputs.cache_dir }}
-      run: |
-        if [[ "${EVENT}" == "schedule" ]]; then
-          make test-e2e-head
-        else
-          make test-e2e ${INPUT_REF:+SUBSTRATE_REF="${INPUT_REF}"}
-        fi
+      run: make test-e2e ${INPUT_REF:+SUBSTRATE_REF="${INPUT_REF}"}
 
     - name: Collect cluster diagnostics on failure
       if: failure()
@@ -98,21 +96,46 @@ jobs:
         kubectl -n ax-system logs deployment/ax-server --tail=200 || true
         kubectl -n ate-system logs deployment/ate-api-server --all-containers --tail=200 || true
 
-    # The registry also holds AX's own images, which are rebuilt every run.
-    # Drop them so the cache holds only the Substrate images.
-    - name: Prune Substrate image cache
-      if: success() && steps.substrate.outputs.version != '' && steps.substrate-cache.outputs.cache-hit != 'true'
-      env:
-        CACHE_DIR: ${{ steps.substrate.outputs.cache_dir }}
-      run: |
-        sudo rm -rf "${CACHE_DIR}"/docker/registry/v2/repositories/ax-*
-        docker exec kind-registry registry garbage-collect --delete-untagged /etc/distribution/config.yml > /dev/null
-        sudo chown -R "$(id -u):$(id -g)" "${CACHE_DIR}"
-        du -sh "${CACHE_DIR}"
+  # The only job that runs `ax local start`: the E2E job above installs AX
+  # with Substrate's own tools. It builds the AX images into a registry on
+  # localhost, as docs/local_installer.md describes, starts a local cluster
+  # from them, and runs a task. The Substrate it installs is the one embedded
+  # in ax, so substrate_ref does not apply.
+  local-install:
+    name: Local install (ax local start)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Checkout AX
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Upload Substrate image cache
-      if: success() && steps.substrate.outputs.version != '' && steps.substrate-cache.outputs.cache-hit != 'true'
-      uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        path: ${{ steps.substrate.outputs.cache_dir }}
-        key: ${{ steps.substrate-cache.outputs.cache-primary-key }}
+        go-version-file: go.mod
+
+    # The script prints the state of the cluster when it fails.
+    - name: Run the local install smoke test
+      run: make test-local-install
+
+  # Nightly and manual check of install.sh, ax local start, ax install, and
+  # examples/simple.yaml against published GitHub release assets and GHCR images.
+  release-install:
+    name: Release install
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - name: Checkout AX
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+    - name: Verify published release install
+      env:
+        GH_TOKEN: ${{ github.token }}
+        INPUT_VERSION: ${{ inputs.ax_version }}
+      run: |
+        tag="${INPUT_VERSION}"
+        if [[ -z "${tag}" ]]; then
+          tag="$(gh release list --repo google/ax --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')"
+        fi
+        AX_VERSION="${tag}" ./hack/test-local-install.sh

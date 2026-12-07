@@ -1,5 +1,8 @@
 # Version-pinned installation
 
+> [!TIP]
+> For automated setup, use `ax local start` to stand up a self-contained local Kubernetes 1.36+ cluster with Agent Substrate `v1.0.0` and AX, or `ax install` to register Substrate caller permissions, resolve `@sha256` digests, and deploy AX onto an existing cluster. The manual steps below document the underlying version-pinned deployment contract for auditing and custom environments.
+
 This source-install recipe uses the development baseline in the
 [version table](#version-compatibility), not the v0.3.x deployment
 layout. Build the CLI, server, and runner from the same checkout. The pins come
@@ -16,13 +19,14 @@ These are the Substrate dependencies recorded in each AX ref's `go.mod`.
 They identify source pins; they do not certify an end-to-end deployment or
 compatibility with an entire Substrate release series. The historical
 pseudo-versions below refer to commits; the development baseline uses the
-published Substrate v0.6.0 tag.
+published Substrate `v1.0.0` tag.
 
 | AX ref | Substrate module version | Substrate checkout |
 |---|---|---|
 | [v0.3.0](https://github.com/google/ax/blob/v0.3.0/go.mod) | `v0.0.0-20260911232748-672533541dbf` | [`672533541dbf`](https://github.com/agent-substrate/substrate/commit/672533541dbfcd29084e4de2475267088bda3651) |
 | [v0.3.1](https://github.com/google/ax/blob/v0.3.1/go.mod) | `v0.0.0-20260911232748-672533541dbf` | [`672533541dbf`](https://github.com/agent-substrate/substrate/commit/672533541dbfcd29084e4de2475267088bda3651) |
-| [Development baseline `a496fc1ff1cf`](https://github.com/google/ax/blob/a496fc1ff1cf9bea4c34924348e4119172cfea5b/go.mod) | `v0.6.0` | [`d3f2363590a1`](https://github.com/agent-substrate/substrate/commit/d3f2363590a11b2f50489971985ba033b4c9eff7) |
+| [`a496fc1ff1cf`](https://github.com/google/ax/blob/a496fc1ff1cf9bea4c34924348e4119172cfea5b/go.mod) | `v0.6.0` | [`d3f2363590a1`](https://github.com/agent-substrate/substrate/commit/d3f2363590a11b2f50489971985ba033b4c9eff7) |
+| [Development baseline `1dd2e923a351`](https://github.com/google/ax/blob/1dd2e923a351ccb369266f8145c8b218cce96c76/go.mod) | `v1.0.0` | [`f86fde9dfb54`](https://github.com/agent-substrate/substrate/commit/f86fde9dfb5424c8d16f613de80469bdbef06541) |
 
 The development baseline uses ax-server and PostgreSQL. v0.3.0 and v0.3.1 use
 Redis and a separate ax-controller; use their own checkouts' manifests and build
@@ -38,10 +42,15 @@ changing the documented baseline or publishing an AX release.
   Control API, atenet router, a `gvisor-default` SandboxConfig, ready gVisor
   WorkerPool capacity, and writable snapshot storage; see
   [Substrate setup](#substrate-setup) for Kubernetes and worker requirements.
-- Kubernetes permissions to deploy AX, inspect services/pods and logs, and
-  create `pods/portforward` connections in both `ax-system` and `ate-system`.
-  For router mTLS, the CLI also needs to list ClusterTrustBundles and create,
-  get, and delete PodCertificateRequests in `ax-system`.
+- Kubernetes permissions to install AX: create and label the AX namespace
+  (`ax-system` by default), deploy AX workloads in it, and read and patch
+  `ate-system` resources (`ate-api-server`, `atenet-router`, and, if present,
+  `k8s-credential-provider` Deployments and the
+  `k8s-credential-provider-namespace-policy` ConfigMap). For runtime CLI use,
+  the caller also needs to inspect services/pods and logs, create
+  `pods/portforward` connections in `ax-system` and `ate-system`, list
+  ClusterTrustBundles, and create, get, and delete PodCertificateRequests in
+  `ax-system`.
 - A default StorageClass that can provision the PostgreSQL **10 GiB ReadWriteOnce**
   volume, or an equivalent pre-provisioned volume.
 - A container registry you can push to and the cluster can pull from. Configure
@@ -54,8 +63,8 @@ remain available. These full commits match the development row in the version ta
 
 ```bash
 set -euo pipefail
-AX_REF=a496fc1ff1cf9bea4c34924348e4119172cfea5b
-SUBSTRATE_REF=d3f2363590a11b2f50489971985ba033b4c9eff7
+AX_REF=1dd2e923a351ccb369266f8145c8b218cce96c76
+SUBSTRATE_REF=f86fde9dfb5424c8d16f613de80469bdbef06541
 git clone https://github.com/google/ax.git ax-install
 cd ax-install
 git checkout --detach "$AX_REF"
@@ -74,24 +83,27 @@ module version matches the table. The development module path is
 
 ### Substrate setup
 
-- A Linux/amd64 Kubernetes cluster configured for the pinned Substrate version.
-  Enable ClusterTrustBundle, ClusterTrustBundleProjection, and
-  PodCertificateRequest, including the `certificates.k8s.io/v1beta1` API used
-  by the pinned manifests. Select its kube context before proceeding.
+- A Linux/amd64 **Kubernetes 1.36+** cluster configured for the pinned Substrate version
+  (with a CNI that enforces `NetworkPolicy`, such as GKE Dataplane V2 or `kind >= v0.32.0`'s
+  `kindnetd`, and `net.ipv4.conf.all.proxy_arp=1` on worker nodes). Enable
+  `ClusterTrustBundle`, `ClusterTrustBundleProjection`, and `PodCertificateRequest`
+  (Kubernetes 1.36+ is required for `PodCertificateRequestSpec.stubPKCS10Request` used by
+  `ax ssh` router mTLS), including the `certificates.k8s.io/v1beta1` API used by the
+  pinned manifests. Select its kube context before proceeding.
 - Worker kernels with OverlayFS `lowerdir+` support through `fsconfig`, as used
-  by the pinned [Substrate image cache](https://github.com/agent-substrate/substrate/blob/d3f2363590a11b2f50489971985ba033b4c9eff7/internal/imagecache/bundle_linux.go).
+  by the pinned [Substrate image cache](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/internal/imagecache/bundle_linux.go).
   This feature is available in
   [upstream Linux 6.8 and newer](https://docs.kernel.org/filesystems/overlayfs.html#multiple-lower-layers);
   vendor kernels may backport it. For kind, check the kernel of the Docker host
   or provider VM: changing the kind node image does not change that kernel.
 
-Install Substrate from `../substrate-ax`, following [that revision's README](https://github.com/agent-substrate/substrate/blob/d3f2363590a11b2f50489971985ba033b4c9eff7/README.md)
-and [operator installation guide](https://github.com/agent-substrate/substrate/blob/d3f2363590a11b2f50489971985ba033b4c9eff7/docs/operator-install.md), then return to the AX checkout.
+Install Substrate from `../substrate-ax`, following [that revision's README](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/README.md)
+and [operator installation guide](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/docs/guides/operator-install.md), then return to the AX checkout.
 Keep its source ref fixed when building or deploying Substrate components. AX's
 `env` module is also pinned by `go.mod`; no separate checkout is needed.
 
 Configure Substrate's cluster-wide `--snapshot-location` and access to its
-[snapshot storage](https://github.com/agent-substrate/substrate/blob/d3f2363590a11b2f50489971985ba033b4c9eff7/docs/operator-install.md#snapshot-storage).
+[snapshot storage](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/docs/guides/operator-install.md#snapshot-storage).
 By default, AX leaves the template-level snapshot storage location (`snapshotsBucket`)
 empty so that Substrate uses its cluster-wide snapshot location. Specifying a custom
 `snapshotsBucket` on an ActorTemplate can only be used when the Substrate
@@ -99,14 +111,17 @@ empty so that Substrate uses its cluster-wide snapshot location. Specifying a cu
 gate is not enabled, Substrate strictly rejects template creation with
 `actor_template.snapshot_config.storage_location: Forbidden`.
 
-[Authorize](https://github.com/agent-substrate/substrate/blob/d3f2363590a11b2f50489971985ba033b4c9eff7/docs/authorization.md)
-`system:serviceaccount:ax-system:ax-server` with global permission to create
-atespaces and permission to manage their actors and templates. Also allow
-`spiffe://cluster.local/ns/ax-system/sa/ax-server`
-in the router's ingress policy (`--ingress-allowed-spiffe-ids` in `ate-setup`).
-Adjust the trust domain if your cluster uses a different one.
+[Authorize](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/docs/guides/authorization.md)
+`system:serviceaccount:ax-system:ax-server` (`--authz-bootstrap-owners` on `ate-api-server`)
+with global permission to create atespaces and permission to manage their actors and templates.
+Also allow `spiffe://cluster.local/ns/ax-system/sa/ax-server`
+in the router's ingress policy (`--ingress-allowed-spiffe-ids` on `atenet-router`), and if
+`k8s-credential-provider` is deployed, allow `ax-system` in
+`ate-system/k8s-credential-provider-namespace-policy` with
+`secretSelector.matchLabels: {"ax.io/credential": "true"}`. Adjust the trust domain if your
+cluster uses a different one.
 
-Create a WorkerPool using the pinned [WorkerPool guide](https://github.com/agent-substrate/substrate/blob/d3f2363590a11b2f50489971985ba033b4c9eff7/docs/api-guide.md#1-workerpool-the-physical-capacity),
+Create a WorkerPool using the pinned [WorkerPool guide](https://github.com/agent-substrate/substrate/blob/f86fde9dfb5424c8d16f613de80469bdbef06541/docs/reference/api-guide.md#1-workerpool-the-physical-capacity),
 with `spec.sandboxClasses: [{name: gvisor}]`, and wait for its worker pods to be
 ready. Installing the Substrate control plane alone does not create this pool.
 This recipe uses gVisor, but AX sets no `workerSelector`: it does not restrict
@@ -146,35 +161,35 @@ IMAGE_TAG="ax-${AX_REF:0:12}"
 make images CONTAINER_CLI=docker IMAGE_ARCH=amd64 \
   AX_IMAGE_REPO="$AX_IMAGE_REPO" IMAGE_TAG="$IMAGE_TAG" \
   AX_SERVER_IMAGE="$AX_IMAGE_REPO/ax-server:$IMAGE_TAG" \
-  AX_TASK_RUNNER_IMAGE="$AX_IMAGE_REPO/ax-task-runner:$IMAGE_TAG"
+  AX_RUNNER_IMAGE="$AX_IMAGE_REPO/ax-runner:$IMAGE_TAG"
 
 grep -Eq '^sha256:[0-9a-f]{64}$' bin/ax-server.digest
-grep -Eq '^sha256:[0-9a-f]{64}$' bin/ax-task-runner.digest
+grep -Eq '^sha256:[0-9a-f]{64}$' bin/ax-runner.digest
 AX_SERVER_DIGEST="$(cat bin/ax-server.digest)"
-AX_TASK_RUNNER_DIGEST="$(cat bin/ax-task-runner.digest)"
+AX_RUNNER_DIGEST="$(cat bin/ax-runner.digest)"
 export AX_SERVER_IMAGE="$AX_IMAGE_REPO/ax-server@$AX_SERVER_DIGEST"
-export AX_DEFAULT_TASK_IMAGE="$AX_IMAGE_REPO/ax-task-runner@$AX_TASK_RUNNER_DIGEST"
-cp bin/ax-server.digest bin/ax-task-runner.digest "$AX_INSTALL_DIR/"
-printf 'AX_REF=%s\nSUBSTRATE_REF=%s\nAX_SERVER_IMAGE=%s\nAX_DEFAULT_TASK_IMAGE=%s\n' \
-  "$AX_REF" "$SUBSTRATE_REF" "$AX_SERVER_IMAGE" "$AX_DEFAULT_TASK_IMAGE" \
+export AX_TASK_IMAGE="$AX_IMAGE_REPO/ax-runner@$AX_RUNNER_DIGEST"
+cp bin/ax-server.digest bin/ax-runner.digest "$AX_INSTALL_DIR/"
+printf 'AX_REF=%s\nSUBSTRATE_REF=%s\nAX_SERVER_IMAGE=%s\nAX_TASK_IMAGE=%s\n' \
+  "$AX_REF" "$SUBSTRATE_REF" "$AX_SERVER_IMAGE" "$AX_TASK_IMAGE" \
   > "$AX_INSTALL_DIR/source-and-images.txt"
 go list -m go.ate.dev/substrate github.com/agent-substrate/env \
   > "$AX_INSTALL_DIR/modules.txt"
 ```
 
 Stop if either digest check fails. Use the registry digests recorded by
-`make images`, not local image IDs or mutable tags. The server uses
-`AX_DEFAULT_TASK_IMAGE` for tasks that omit `spec.image`. An explicit task image
-overrides it: replace private image references in any adapted examples with your
-own runner digest ([#424](https://github.com/google/ax/issues/424)).
+`make images`, not local image IDs or mutable tags. Every Task must set
+`spec.profile.image` (or `spec.profile.ateTemplate.name`); the server rejects a
+Task without one. Use `AX_TASK_IMAGE` there, and replace private image
+references in any adapted examples with your own runner digest
+([#424](https://github.com/google/ax/issues/424)).
 
 ## 3. Render and deploy the control plane
 
-Render both image references into a saved copy of the production manifest:
+Render the server image reference into a saved copy of the production manifest:
 
 ```bash
 sed -e "s|\${AX_SERVER_IMAGE}|$AX_SERVER_IMAGE|g" \
-  -e "s|\${AX_DEFAULT_TASK_IMAGE}|$AX_DEFAULT_TASK_IMAGE|g" \
   deploy/ax-server.yaml > "$AX_INSTALL_DIR/ax-server.yaml"
 ```
 
@@ -206,6 +221,7 @@ retaining the volume would break authentication.
 ```bash
 kubectl --context "$AX_CONTEXT" create namespace ax-system --dry-run=client -o yaml \
   | kubectl --context "$AX_CONTEXT" apply -f -
+kubectl --context "$AX_CONTEXT" label namespace ax-system ate.dev/api-access=true --overwrite
 kubectl --context "$AX_CONTEXT" -n ax-system get secret ax-postgres >/dev/null 2>&1 \
   || kubectl --context "$AX_CONTEXT" -n ax-system create secret generic ax-postgres \
     --from-literal=password="$(openssl rand -hex 24)"
@@ -227,7 +243,7 @@ remove it.
 
 Control-plane rollout alone does not verify a sandbox. This task exercises the
 runner and guest exec without requiring a Workspace, Model, or model API key.
-It omits `spec.image` to check the server's configured default:
+It runs the `ax-runner` image you built:
 
 ```bash
 AX_CHECK_TASK="ax-install-$(date +%s)"
@@ -239,7 +255,9 @@ metadata:
   atespace: default
 spec:
   debug: true
-  command: ["sleep", "infinity"]
+  profile:
+    image: ${AX_TASK_IMAGE}
+  commands: ["sleep", "infinity"]
 EOF
 "$AX_BIN" --context "$AX_CONTEXT" -n ax-system apply -f "$AX_INSTALL_DIR/task.yaml"
 "$AX_BIN" --context "$AX_CONTEXT" -n ax-system describe task "$AX_CHECK_TASK"
@@ -247,15 +265,15 @@ EOF
 
 A newly created task should be `Suspended`. In the server log, confirm the
 `reconciling task` entry for this task has an `image` matching
-`$AX_DEFAULT_TASK_IMAGE`. If creation fails or conditions report
-`TemplateCreationFailed`, diagnose the error before proceeding:
+`$AX_TASK_IMAGE`. If creation fails, diagnose the error before proceeding:
 
 ```bash
 kubectl --context "$AX_CONTEXT" -n ax-system logs deployment/ax-server --since=10m
 ```
 
-To recreate a `Suspended` or `Failed` check task, delete it before applying it
-again; those tasks are immutable. Once creation succeeds, resume it:
+A failed creation leaves no task. To recreate a `Suspended` check task, delete
+it before applying it again; tasks are immutable. Once creation succeeds,
+resume it:
 
 ```bash
 "$AX_BIN" --context "$AX_CONTEXT" -n ax-system resume task "$AX_CHECK_TASK"
@@ -263,7 +281,7 @@ again; those tasks are immutable. Once creation succeeds, resume it:
 ```
 
 Continue when the task is `Running` with `Ready=True`. Substrate first waits for
-the runner's wakeup probe; a failure can produce `ActorResumeFailed`. Check the
+the runner's wakeup probe; a failure makes `resume` fail. Check the
 reported error, worker capacity, image pulls, snapshot storage, and worker logs,
 then retry `resume` after fixing the cause.
 
@@ -300,4 +318,9 @@ After the check succeeds, remove the task and stop the tunnel:
 
 When upgrading, select a new AX ref and its recorded Substrate dependency,
 rebuild all AX components, and repeat these checks. Keep release and development
-components together at the chosen ref.
+components together at the chosen ref. Because pre-release `main` commits may
+evolve PostgreSQL constraints in place on startup (for example `locks` moving
+from `PRIMARY KEY (key)` to `PRIMARY KEY (key, token)`), scale
+`deployment/ax-server` down to `0` replicas before applying a new `main` image
+against an existing PostgreSQL volume rather than rolling old and new pods
+concurrently.

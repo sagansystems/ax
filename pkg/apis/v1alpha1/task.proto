@@ -1,0 +1,191 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package ax.v1alpha1;
+
+import "google/protobuf/struct.proto";
+import "pkg/apis/v1alpha1/common.proto";
+import "pkg/apis/v1alpha1/gateway.proto";
+import "pkg/apis/v1alpha1/workspace.proto";
+
+option go_package = "github.com/google/ax/pkg/apis/v1alpha1";
+
+message Task {
+  string api_version = 1;
+  string kind = 2;
+  // +k8s:required
+  ObjectMeta metadata = 3;
+  // +k8s:optional
+  TaskSpec spec = 4;
+  // Set by the server; ignored on input.
+  //
+  // +k8s:optional
+  TaskStatus status = 5;
+}
+
+message TaskSpec {
+  // Compute profile (image, resources, ate_template) for this task's sandbox.
+  // There is no server-wide default image, so the task must get one from here
+  // or from its bound Workspace.
+  //
+  // Precedence is whole-profile, never field-merged with WorkspaceSpec.profile:
+  //   - If omitted (or empty), the task uses the bound Workspace's
+  //     spec.profile (hitting its pre-warmed workspace snapshot). The task is
+  //     rejected if it binds no Workspace or its Workspace has no profile.
+  //   - If set (any field populated), it must set image or ate_template.name
+  //     and is used as-is; WorkspaceSpec.profile is ignored and unset resource
+  //     limits fall back to server defaults. When it differs from
+  //     WorkspaceSpec.profile, the task cold-boots and runs workspace setup in
+  //     its own compute profile instead of starting from the pre-warmed
+  //     snapshot.
+  //
+  // +k8s:optional
+  Profile profile = 1;
+
+  // Command argv; if empty, runs the resolved image's ENTRYPOINT + CMD in its WORKDIR.
+  repeated string commands = 2;
+
+  // Non-secret environment variables merged on top of the image's Env.
+  repeated EnvVar env = 3;
+
+  // workspace binds the Workspace the task works in. It is mounted at
+  // /workspace unless the binding sets a path, and that path is the task
+  // command's working directory. A task without a workspace gets an empty
+  // working directory at /workspace.
+  //
+  // +k8s:optional
+  WorkspaceRef workspace = 4;
+
+  // debug enables the in-container guest services (process execution and file
+  // access) that back `ax ssh`. Off by default.
+  bool debug = 5;
+
+  // config is free-form, runner-defined configuration. AX stores it and
+  // hands it to the runner as-is, as part of the Task in AX_TASK_YAML and
+  // the task metadata endpoint. The control plane only checks that it is an
+  // object within 16 KiB; it does not validate or interpret it.
+  // It is stored in plain text and shown by `ax get task`, so it must not
+  // hold secrets.
+  //
+  // +k8s:optional
+  // +k8s:customValidation # at most 16 KiB as JSON
+  google.protobuf.Struct config = 6;
+
+  // Optional natural-language task goal.
+  Goal goal = 7;
+
+  // gateway binds the Gateway whose rules allow the task's external network
+  // traffic. Rules are copied onto the actor when the task is created (later
+  // edits or deletes of the gateway don't change existing tasks, and binding a
+  // missing gateway fails). A task without a Gateway has no external network
+  // access.
+  //
+  // +k8s:optional
+  GatewayRef gateway = 8;
+
+  // Logical multi-turn session / conversation thread ID. Defaults to
+  // metadata.uid on CreateTask if unset.
+  string session_id = 9;
+}
+
+message EnvVar {
+  string name = 1;
+  string value = 2;
+}
+
+message Goal {
+  // Goal as natural language.
+  string text = 1;
+}
+
+// TaskState is where a task is in its lifecycle. It is the state of the task's
+// actor on Agent Substrate, with the same names and numbers as Substrate's
+// ActorState; it is read from the actor and never stored.
+enum TaskState {
+  // Reserved for ActorState values Substrate may add.
+  reserved 8 to 199;
+
+  TASK_STATE_UNSPECIFIED = 0;
+  TASK_STATE_RESUMING = 1;
+  TASK_STATE_RUNNING = 2;
+  TASK_STATE_SUSPENDING = 3;
+  TASK_STATE_SUSPENDED = 4;
+  TASK_STATE_CRASHED = 5;
+  TASK_STATE_DELETING = 6;
+  TASK_STATE_REVERTING = 7;
+}
+
+message TaskStatus {
+  string actor = 1;
+  // actor_uid is the current actor's Substrate UID (ate.actor.uid in telemetry).
+  // Read from Substrate, never stored; empty when the actor cannot be read.
+  string actor_uid = 2;
+  // +k8s:optional
+  ObjectRef ate_template = 3;
+  repeated Condition conditions = 4;
+  TaskState state = 5;
+  // Effective command argv executed by each run: spec.commands if set,
+  // otherwise the image's ENTRYPOINT + CMD.
+  repeated string resolved_argv = 6;
+}
+
+// --- RPC Request & Response Messages ---
+
+// Tasks
+message GetTaskRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+message ListTasksRequest {
+  string atespace = 1;
+  // Maximum number of tasks to return; the server may return fewer. If unset,
+  // at most 50 are returned. Values above 1000 are coerced to 1000.
+  //
+  // +k8s:optional
+  // +k8s:minimum=1
+  int32 page_size = 2;
+  // Page token from a previous ListTasks response. Leave empty for the first
+  // page.
+  string page_token = 3;
+}
+
+message ListTasksResponse {
+  repeated Task tasks = 1;
+  // Token for the next page. Empty if this is the last page.
+  string next_page_token = 2;
+}
+
+message CreateTaskRequest {
+  // +k8s:required
+  // +k8s:customValidation # name not reserved for setup actors; a profile, or a workspace to take it from; encoded size
+  Task task = 1;
+}
+
+message DeleteTaskRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+message SuspendTaskRequest {
+  string atespace = 1;
+  string name = 2;
+}
+
+message ResumeTaskRequest {
+  string atespace = 1;
+  string name = 2;
+}

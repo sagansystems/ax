@@ -6,8 +6,6 @@ bin/
 *.test
 /ax
 /ax-server
-/ax-task-runner
+/ax-runner
 
 .vscode/
-/claude-code-runner
-ax-claude-code-runner

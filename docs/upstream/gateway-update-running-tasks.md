@@ -9,7 +9,7 @@ A task copies its bound Gateway's rules into its actor's egress policy once, whe
 ## Change
 
 1. **Resume re-applies the Gateway.** `TaskManager.Resume` reads the task's bound Gateway and makes its current rules the actor's egress policy before resuming the actor (`rebindGateway` in `internal/controller/task.go`). A task with no Gateway still gets no policy.
-2. **UpdateGateway pushes to running tasks.** After the Gateway is saved, `applyGatewayToRunningTasks` (`internal/server/gateway.go`) lists the bound tasks with `ListTaskNamesByGateway` and, under each task's lock, replaces the egress policy of every actor that is `RUNNING` or `RESUMING`. Suspended tasks are skipped; step 1 covers them on resume.
+2. **UpdateGateway pushes to running tasks.** After the Gateway is saved, `applyGatewayToRunningTasks` (`internal/server/gateway.go`) lists the bound tasks with `ListTaskNamesByGateway` and, under each task's lock, replaces the egress policy of every actor that is `RUNNING` or `RESUMING`. Under the task's lock it re-reads the stored task and skips it if it is gone or now binds another Gateway, since the list was read before the lock. Suspended tasks are skipped; step 1 covers them on resume.
 3. **`substrate.Client.ReplaceActorEgressPolicy`** creates the policy when the actor has none, does nothing when the rules already match (after filling in the ports ate-api-server defaults), and otherwise calls `UpdateActorEgressPolicy` with the stored policy's uid and version as preconditions, so a concurrent change makes the update fail instead of overwriting it.
 
 ### Failure behaviour
@@ -28,6 +28,7 @@ In Kind with Substrate v1.0.1, an added host answered within about 9 seconds whi
 - `internal/controller/task_test.go` `TestTaskManager_ResumeReappliesGateway`: a resume applies the Gateway's current rules and leaves a task without a Gateway with no policy.
 - `internal/server/server_test.go`:
   - `TestServer_UpdateGatewayAppliesToRunningTasks`: running tasks get the update, a suspended task gets it on resume, an unbound task is untouched; with one actor refusing the update, the Gateway is saved, the other task is updated, the error names only the failed task, and applying again fixes it.
+  - `TestServer_UpdateGatewaySkipsTaskReboundAfterListing`: a task rebound to another Gateway between the listing and its lock keeps its rules.
   - `TestServer_UpdateGatewayBoundsTaskLockWait`: with one task's lock held, UpdateGateway reports that task after the timeout and still updates the other.
 - `internal/substrate/substratetest` gains `UpdateActorEgressPolicy` and a hook to make it fail.
 - `test/e2e/gateway_policy_test.go`:

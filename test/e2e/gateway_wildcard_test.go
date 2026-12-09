@@ -100,29 +100,25 @@ func TestE2E_GatewayWildcard(t *testing.T) {
 	env.mustRunAX(t, ns, "resume", "task", task)
 	expectReachable(t, ns, task, "https://"+hostA+"/", resumeSettleWait)
 
-	for _, url := range []string{
-		"http://169.254.169.254.nip.io/latest/meta-data/",
-		"http://127.0.0.1.nip.io/",
-		"http://169.254.1.1.nip.io/",
-	} {
-		if got := egressStatus(t, ns, task, url); !strings.HasPrefix(got, "403") {
-			t.Errorf("GET %s = %q, want 403 from the egress gateway", url, got)
+	// The sandbox connects to a public address, so the request reaches the
+	// egress gateway, which resolves the name itself.
+	public := strings.Fields(env.ssh(t, ns, task, "getent hosts "+hostA))[0]
+	for _, name := range []string{"169.254.169.254.nip.io", "127.0.0.1.nip.io", "169.254.1.1.nip.io", "localhost"} {
+		if got := egressStatus(t, ns, task, "--resolve "+name+":80:"+public+" http://"+name+"/latest/meta-data/"); !strings.HasPrefix(got, "403") {
+			t.Errorf("GET http://%s via the gateway = %q, want 403", name, got)
 		} else {
-			t.Logf("GET %s = %q", url, got)
+			t.Logf("GET http://%s via the gateway = %q", name, got)
 		}
-	}
-	for _, url := range []string{
-		"https://169.254.169.254.nip.io/",
-		"https://127.0.0.1.nip.io/",
-	} {
-		if got := egressStatus(t, ns, task, "-k "+url); gotResponse(got) {
-			t.Errorf("GET %s over tlsPassthrough = %q, want no response", url, got)
+		if got := egressStatus(t, ns, task, "-k --resolve "+name+":443:"+public+" https://"+name+"/"); gotResponse(got) {
+			t.Errorf("GET https://%s via the gateway over tlsPassthrough = %q, want no response", name, got)
 		} else {
-			t.Logf("GET %s over tlsPassthrough = %q", url, got)
+			t.Logf("GET https://%s via the gateway over tlsPassthrough = %q", name, got)
 		}
 	}
 	for _, url := range []string{
 		"http://169.254.169.254/latest/meta-data/",
+		"http://169.254.169.254.nip.io/latest/meta-data/",
+		"http://127.0.0.1.nip.io/",
 		"http://" + "probe." + probeNS + ".svc.cluster.local/",
 		"http://ax-server." + env.AXSystemNamespace + ".svc.cluster.local:8080/healthz",
 		"http://ax-echo." + env.AXSystemNamespace + ".svc.cluster.local/",

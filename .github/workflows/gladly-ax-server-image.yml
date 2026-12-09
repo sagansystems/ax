@@ -29,7 +29,8 @@ jobs:
     name: build ax-server image
     runs-on: ubuntu-latest
     outputs:
-      image: ${{ steps.ko.outputs.image }}
+      # not the full image reference: GitHub drops an output containing a secret's value, and REGISTRY holds DOCKERHUB_USERNAME
+      digest: ${{ steps.ko.outputs.digest }}
       tag: ${{ steps.ko.outputs.tag }}
     env:
       PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
@@ -133,7 +134,9 @@ jobs:
             --image-annotation="org.opencontainers.image.revision=${AX_COMMIT}" \
             --image-annotation="${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
             ./cmd/ax-server)
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          if [[ "${image}" == *@sha256:* ]]; then
+            echo "digest=${image##*@}" >> "$GITHUB_OUTPUT"
+          fi
           echo "tag=${AX_TAG}" >> "$GITHUB_OUTPUT"
 
   # gladly-ax scripts/install-ax.sh finds the release whose notes name the ax-server digest the cluster runs
@@ -146,7 +149,7 @@ jobs:
     env:
       PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
       AX_TAG: ${{ needs.build.outputs.tag }}
-      AX_SERVER_IMAGE: ${{ needs.build.outputs.image }}
+      AX_SERVER_DIGEST: ${{ needs.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -175,9 +178,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          digest="${AX_SERVER_IMAGE##*@}"
+          digest="${AX_SERVER_DIGEST}"
           if [[ "${digest}" != sha256:* ]]; then
-            echo "::error::ko printed no digest for ax-server: ${AX_SERVER_IMAGE}"
+            echo "::error::ko printed no digest for ax-server"
             exit 1
           fi
           notes="ax CLI built from ${GITHUB_SHA}, for ax-server image docker.io/sagan/ax-server:${AX_TAG} (${digest})."

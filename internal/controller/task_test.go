@@ -81,6 +81,7 @@ type mockControlServer struct {
 	// for Substrate rejecting a template (for example an invalid quantity).
 	createTemplateErr     error
 	createdEgressPolicies []*ateapipb.CreateActorEgressPolicyRequest
+	updatedEgressPolicies []*ateapipb.UpdateActorEgressPolicyRequest
 	// egressPolicyCalls counts the egress policy calls of any kind.
 	egressPolicyCalls int
 }
@@ -90,6 +91,18 @@ func (m *mockControlServer) GetActorEgressPolicy(_ context.Context, req *ateapip
 	for _, created := range m.createdEgressPolicies {
 		if proto.Equal(created.GetActor(), req.GetActor()) {
 			return created.GetEgressPolicy(), nil
+		}
+	}
+	return nil, status.Error(codes.NotFound, "egress policy not found")
+}
+
+func (m *mockControlServer) UpdateActorEgressPolicy(_ context.Context, req *ateapipb.UpdateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	m.egressPolicyCalls++
+	m.updatedEgressPolicies = append(m.updatedEgressPolicies, req)
+	for _, created := range m.createdEgressPolicies {
+		if proto.Equal(created.GetActor(), req.GetActor()) {
+			created.EgressPolicy = req.GetEgressPolicy()
+			return req.GetEgressPolicy(), nil
 		}
 	}
 	return nil, status.Error(codes.NotFound, "egress policy not found")
@@ -1759,4 +1772,97 @@ func conditionMessage(task *v1alpha1.Task, condType string) string {
 		}
 	}
 	return ""
+}
+
+type fakeGatewayStore map[string]*v1alpha1.Gateway
+
+func (f fakeGatewayStore) GetGateway(_ context.Context, _, name string) (*v1alpha1.Gateway, error) {
+	gw, ok := f[name]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "gateway not found")
+	}
+	return gw, nil
+}
+
+func TestTaskManager_ResumeReappliesGateway(t *testing.T) {
+	ctx := context.Background()
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to listen: %v", err)
+	}
+	defer lis.Close()
+
+	mockSrv := &mockControlServer{}
+	grpcServer := grpc.NewServer()
+	ateapipb.RegisterControlServer(grpcServer, mockSrv)
+	go grpcServer.Serve(lis)
+	defer grpcServer.Stop()
+
+	client, err := substrate.NewClientWithOptions(substrate.ClientOptions{Target: lis.Addr().String(), Plaintext: true})
+	if err != nil {
+		t.Fatalf("failed to create substrate client: %v", err)
+	}
+	defer client.Close()
+
+	gateway := func(host string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw", Atespace: "default"},
+			Spec:     &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{Https: &ateapipb.HttpsRule{Hostnames: []string{host}}}}},
+		}
+	}
+	gateways := fakeGatewayStore{"gw": gateway("a.example.com")}
+	manager := controller.NewTaskManager(client)
+	manager.WorkspaceReadyTimeout = 200 * time.Millisecond
+	manager.GatewayStore = gateways
+
+	newTask := func(name string) *v1alpha1.Task {
+		return &v1alpha1.Task{
+			ApiVersion: v1alpha1.APIVersion,
+			Kind:       v1alpha1.KindTask,
+			Metadata:   &v1alpha1.ObjectMeta{Name: name, Atespace: "default"},
+			Spec:       &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghrc.io/my-org/my-image"}},
+		}
+	}
+
+	unbound := newTask("unbound-task")
+	if err := manager.Create(ctx, unbound, nil, nil); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if err := manager.Resume(ctx, unbound, nil); err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if n := mockSrv.egressPolicyCalls; n != 0 {
+		t.Fatalf("made %d egress policy calls for a task that binds no gateway, want none", n)
+	}
+
+	bound := newTask("bound-task")
+	bound.Spec.Gateway = &v1alpha1.GatewayRef{Name: "gw"}
+	if err := manager.Create(ctx, bound, nil, gateways["gw"]); err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+	if err := manager.Resume(ctx, bound, nil); err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if n := len(mockSrv.updatedEgressPolicies); n != 0 {
+		t.Fatalf("Resume with unchanged gateway rules made %d updates, want none", n)
+	}
+
+	gateways["gw"] = gateway("b.example.com")
+	if err := manager.Resume(ctx, bound, nil); err != nil {
+		t.Fatalf("Resume failed: %v", err)
+	}
+	if n := len(mockSrv.updatedEgressPolicies); n != 1 {
+		t.Fatalf("Resume after a gateway edit made %d updates, want 1", n)
+	}
+	req := mockSrv.updatedEgressPolicies[0]
+	if actor, policy := req.GetActor(), req.GetEgressPolicy(); actor.GetName() != "bound-task" || policy.GetMetadata().GetName() != "default" ||
+		len(policy.GetRules()) != 1 || policy.GetRules()[0].GetHttps().GetHostnames()[0] != "b.example.com" {
+		t.Errorf("update request = %v, want the edited gateway's rules as policy \"default\" of actor default/bound-task", req)
+	}
+
+	delete(gateways, "gw")
+	if err := manager.Resume(ctx, bound, nil); err == nil {
+		t.Fatal("Resume with the bound gateway missing succeeded, want an error")
+	}
 }

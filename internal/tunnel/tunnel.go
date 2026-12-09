@@ -17,6 +17,7 @@ package tunnel
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -36,6 +37,13 @@ var portForwardRegex = regexp.MustCompile(`Forwarding from .*:(\d+)\s+->`)
 // kubectl authenticates before it listens; an exec credential plugin such as tsh can take tens of seconds.
 const portForwardReadyTimeout = 60 * time.Second
 
+// ErrKubectlNotFound is returned by InstalledKubectl when kubectl is neither
+// on PATH nor in ~/.ax/bin.
+var ErrKubectlNotFound = errors.New("kubectl not found on PATH or in ~/.ax/bin")
+
+// ErrNoContext reports that no kubeconfig context is selected or configured.
+var ErrNoContext = errors.New("no active kubeconfig context")
+
 type TunnelInfo struct {
 	Context   string    `json:"context"`
 	Namespace string    `json:"namespace"`
@@ -52,6 +60,15 @@ type Options struct {
 	Service   string // default: ax-server
 	Target    string // e.g. "pod/name" or "svc/name" (overrides Service if set)
 	Port      int    // remote port, default: 8080
+	// FromEnv reads AX_SERVER (when Context is empty) and AX_SYSTEM_NAMESPACE
+	// (when Namespace is empty).
+	FromEnv bool
+	// FallbackURL is returned when no kubeconfig context is configured; when
+	// empty, EnsureServerURL returns ErrNoContext instead.
+	FallbackURL string
+	// Kubectl finds the kubectl binary when a tunnel has to be started. Nil
+	// means InstalledKubectl.
+	Kubectl KubectlResolver
 }
 
 func SanitizeContext(name string) string {
@@ -83,12 +100,24 @@ func TunnelDir() (string, error) {
 	return p, os.MkdirAll(p, 0755)
 }
 
-func GetTunnel(ctxName string) (*TunnelInfo, error) {
+// tunnelKey names the state and log files of the tunnel to namespace in a
+// context, so that a context can have a tunnel to each AX installation in it.
+// The default namespace keeps the name that every tunnel had before the
+// namespace was part of it.
+func tunnelKey(ctxName, namespace string) string {
+	key := SanitizeContext(ctxName)
+	if namespace != "" && namespace != v1alpha1.DefaultSystemNamespace {
+		key += "." + SanitizeContext(namespace)
+	}
+	return key
+}
+
+func GetTunnel(ctxName, namespace string) (*TunnelInfo, error) {
 	dir, err := TunnelDir()
 	if err != nil {
 		return nil, err
 	}
-	statePath := filepath.Join(dir, SanitizeContext(ctxName)+".json")
+	statePath := filepath.Join(dir, tunnelKey(ctxName, namespace)+".json")
 	data, err := os.ReadFile(statePath)
 	if err != nil {
 		return nil, err
@@ -105,7 +134,7 @@ func SaveTunnel(info *TunnelInfo) error {
 	if err != nil {
 		return err
 	}
-	statePath := filepath.Join(dir, SanitizeContext(info.Context)+".json")
+	statePath := filepath.Join(dir, tunnelKey(info.Context, info.Namespace)+".json")
 	data, err := json.MarshalIndent(info, "", "  ")
 	if err != nil {
 		return err
@@ -125,17 +154,24 @@ func StopTunnel(info *TunnelInfo) error {
 
 	dir, err := TunnelDir()
 	if err == nil {
-		_ = os.Remove(filepath.Join(dir, SanitizeContext(info.Context)+".json"))
+		_ = os.Remove(filepath.Join(dir, tunnelKey(info.Context, info.Namespace)+".json"))
 	}
 	return nil
 }
 
+// StopTunnelByContext stops the context's tunnels, in every namespace.
 func StopTunnelByContext(ctxName string) error {
-	info, err := GetTunnel(ctxName)
+	tunnels, err := ListTunnels()
 	if err != nil {
 		return err
 	}
-	return StopTunnel(info)
+	err = os.ErrNotExist
+	for _, info := range tunnels {
+		if info.Context == ctxName {
+			err = StopTunnel(info)
+		}
+	}
+	return err
 }
 
 func ListTunnels() ([]*TunnelInfo, error) {
@@ -180,27 +216,36 @@ func IsTunnelHealthy(port int) bool {
 }
 
 // EnsureServerURL resolves the AX server URL.
-// If ServerURL or AX_SERVER is explicitly set, it returns that.
-// Otherwise, it checks the active Kubernetes context (or opts.Context)
-// and establishes/reuses a background port-forward tunnel to svc/ax-server.
-func EnsureServerURL(opts Options) (string, error) {
+// If ServerURL is set (or FromEnv is set, Context is empty, and AX_SERVER is
+// set), it returns that. Otherwise, it resolves the Kubernetes context and
+// establishes or reuses a background port-forward tunnel to svc/ax-server.
+//
+// Cancelling ctx stops the wait for a new tunnel and kills the port-forward
+// that was being started. A tunnel that EnsureServerURL returned keeps running
+// after ctx is cancelled, so that later calls can reuse it.
+func EnsureServerURL(ctx context.Context, opts Options) (string, error) {
 	if opts.ServerURL != "" {
 		return opts.ServerURL, nil
 	}
-	if env := os.Getenv("AX_SERVER"); env != "" {
-		return env, nil
+	if opts.FromEnv && opts.Context == "" {
+		if env := os.Getenv("AX_SERVER"); env != "" {
+			return env, nil
+		}
 	}
 
 	ctxName, err := CurrentContext(opts.Context)
 	if err != nil || ctxName == "" {
-		// No Kubernetes context found; fallback to local default
-		return "http://localhost:8080", nil
+		if opts.FallbackURL != "" {
+			return opts.FallbackURL, nil
+		}
+		return "", ErrNoContext
 	}
 
 	if opts.Namespace == "" {
-		if envNs := os.Getenv("AX_SYSTEM_NAMESPACE"); envNs != "" {
-			opts.Namespace = envNs
-		} else {
+		if opts.FromEnv {
+			opts.Namespace = os.Getenv("AX_SYSTEM_NAMESPACE")
+		}
+		if opts.Namespace == "" {
 			opts.Namespace = v1alpha1.DefaultSystemNamespace
 		}
 	}
@@ -212,7 +257,7 @@ func EnsureServerURL(opts Options) (string, error) {
 	}
 
 	// Check for existing active tunnel
-	if existing, err := GetTunnel(ctxName); err == nil && existing != nil {
+	if existing, err := GetTunnel(ctxName, opts.Namespace); err == nil && existing != nil {
 		// Empty Namespace/Service means the tunnel was recorded before these fields
 		// existed; treat it as matching for backward compatibility.
 		sameTarget := (existing.Namespace == "" || existing.Namespace == opts.Namespace) &&
@@ -229,12 +274,7 @@ func EnsureServerURL(opts Options) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("creating tunnel directory: %w", err)
 	}
-	logPath := filepath.Join(dir, SanitizeContext(ctxName)+".log")
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	if err != nil {
-		return "", fmt.Errorf("opening tunnel log: %w", err)
-	}
-	defer logFile.Close()
+	logPath := filepath.Join(dir, tunnelKey(ctxName, opts.Namespace)+".log")
 
 	var kArgs []string
 	if ctxName != "" {
@@ -246,63 +286,110 @@ func EnsureServerURL(opts Options) (string, error) {
 	}
 	kArgs = append(kArgs, "port-forward", "-n", opts.Namespace, targetRes, fmt.Sprintf(":%d", opts.Port))
 
-	cmd := exec.Command("kubectl", kArgs...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-
-	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("spawning kubectl port-forward for context %q: %w", ctxName, err)
+	kubectlBin, err := resolveKubectl(ctx, opts.Kubectl)
+	if err != nil {
+		return "", err
 	}
-	exited := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(exited)
-	}()
 
-	// Wait for port assignment from log output
-	localPort := 0
-	deadline := time.Now().Add(portForwardReadyTimeout)
-	for localPort == 0 && time.Now().Before(deadline) {
-		kubectlExited := false
-		select {
-		case <-exited:
-			kubectlExited = true
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		logData, _ := os.ReadFile(logPath)
-		if match := portForwardRegex.FindStringSubmatch(string(logData)); len(match) > 1 {
-			if p, err := strconv.Atoi(match[1]); err == nil && p > 0 {
-				localPort = p
-				continue
+	var (
+		cmd       *exec.Cmd
+		localPort int
+		lastErr   error
+	)
+	for attempt := 0; attempt < 6; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(time.Duration(attempt) * time.Second):
 			}
 		}
-		if kubectlExited {
-			return "", fmt.Errorf("kubectl port-forward exited for context %q: %s", ctxName, strings.TrimSpace(string(logData)))
+		logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			return "", fmt.Errorf("opening tunnel log: %w", err)
+		}
+
+		cmd = exec.Command(kubectlBin, kArgs...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+
+		startErr := cmd.Start()
+		_ = logFile.Close()
+		if startErr != nil {
+			return "", fmt.Errorf("spawning kubectl port-forward for context %q: %w", ctxName, startErr)
+		}
+
+		exited := make(chan struct{})
+		go func(c *exec.Cmd) {
+			_ = c.Wait()
+			close(exited)
+		}(cmd)
+
+		localPort = 0
+		earlyExit := false
+		deadline := time.Now().Add(portForwardReadyTimeout)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			time.Sleep(50 * time.Millisecond)
+
+			logData, _ := os.ReadFile(logPath)
+			if match := portForwardRegex.FindStringSubmatch(string(logData)); len(match) > 1 {
+				if p, err := strconv.Atoi(match[1]); err == nil && p > 0 {
+					localPort = p
+					break
+				}
+			}
+
+			select {
+			case <-exited:
+				logData, _ = os.ReadFile(logPath)
+				lastErr = fmt.Errorf("kubectl port-forward exited for context %q: %s", ctxName, strings.TrimSpace(string(logData)))
+				earlyExit = true
+			default:
+			}
+			if earlyExit {
+				break
+			}
+		}
+
+		if err := ctx.Err(); err != nil {
+			_ = cmd.Process.Kill()
+			<-exited
+			return "", err
+		}
+
+		if localPort == 0 && !earlyExit {
+			_ = cmd.Process.Kill()
+			<-exited
+			logData, _ := os.ReadFile(logPath)
+			lastErr = fmt.Errorf("timed out after %s waiting for kubectl port-forward on context %q: %s", portForwardReadyTimeout, ctxName, strings.TrimSpace(string(logData)))
+		}
+
+		if localPort > 0 {
+			healthy := false
+			healthDeadline := time.Now().Add(3 * time.Second)
+			for time.Now().Before(healthDeadline) && ctx.Err() == nil {
+				if IsTunnelHealthy(localPort) {
+					healthy = true
+					break
+				}
+				time.Sleep(100 * time.Millisecond)
+			}
+			if healthy {
+				lastErr = nil
+				break
+			}
+			_ = cmd.Process.Kill()
+			<-exited
+			lastErr = fmt.Errorf("tunnel started on port %d but health check failed for context %q", localPort, ctxName)
+		}
+
+		if lastErr != nil && !isTransientPortForwardErr(lastErr.Error()) {
+			return "", lastErr
 		}
 	}
-
-	if localPort == 0 {
-		_ = cmd.Process.Kill()
-		logData, _ := os.ReadFile(logPath)
-		return "", fmt.Errorf("timed out after %s waiting for kubectl port-forward on context %q: %s", portForwardReadyTimeout, ctxName, strings.TrimSpace(string(logData)))
-	}
-
-	// Wait for healthz to respond
-	healthy := false
-	healthDeadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(healthDeadline) {
-		if IsTunnelHealthy(localPort) {
-			healthy = true
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	if !healthy {
-		_ = cmd.Process.Kill()
-		return "", fmt.Errorf("tunnel started on port %d but health check failed for context %q", localPort, ctxName)
+	if lastErr != nil {
+		return "", lastErr
 	}
 
 	info := &TunnelInfo{
@@ -318,9 +405,28 @@ func EnsureServerURL(opts Options) (string, error) {
 	return fmt.Sprintf("http://127.0.0.1:%d", localPort), nil
 }
 
+func isTransientPortForwardErr(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, sub := range []string{
+		"pod not found",
+		"unable to upgrade connection",
+		"pod is not running",
+		"container not running",
+		"connection refused",
+		"no endpoints available",
+		"health check failed",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
 // PortForward starts an ephemeral port-forward to a Kubernetes resource (e.g. pod/name or svc/name)
-// and returns the local assigned port and a cleanup function.
-func PortForward(ctx context.Context, kubeContext, namespace, targetResource string, remotePort int) (int, func(), error) {
+// and returns the local assigned port and a cleanup function. A nil kubectl
+// means InstalledKubectl.
+func PortForward(ctx context.Context, kubectl KubectlResolver, kubeContext, namespace, targetResource string, remotePort int) (int, func(), error) {
 	ctxName, err := CurrentContext(kubeContext)
 	if err != nil {
 		ctxName = ""
@@ -335,7 +441,11 @@ func PortForward(ctx context.Context, kubeContext, namespace, targetResource str
 	}
 	kArgs = append(kArgs, "port-forward", targetResource, fmt.Sprintf(":%d", remotePort))
 
-	cmd := exec.CommandContext(ctx, "kubectl", kArgs...)
+	kubectlBin, err := resolveKubectl(ctx, kubectl)
+	if err != nil {
+		return 0, nil, err
+	}
+	cmd := exec.CommandContext(ctx, kubectlBin, kArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	pr, pw, err := os.Pipe()

@@ -16,12 +16,15 @@ package tunnel
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -65,9 +68,156 @@ func TestPortForwardRegex(t *testing.T) {
 	}
 }
 
-// TestPortForwardWaitsForSlowKubectl reproduces kubectl taking longer than the
-// old 5s (EnsureServerURL) and 8s (PortForward) limits to print its listen line,
-// as it does when an exec credential plugin such as tsh is slow.
+func TestEnsureServerURL(t *testing.T) {
+	// Healthy tunnels are already recorded for two AX installations in one
+	// cluster, so no kubectl runs. The first is recorded without a namespace,
+	// as tunnels were before the namespace was part of the file name.
+	t.Setenv("AX_HOME", t.TempDir())
+	urls := map[string]string{}
+	for _, namespace := range []string{"", "ax-remote"} {
+		healthz := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		t.Cleanup(healthz.Close)
+		port := healthz.Listener.Addr().(*net.TCPAddr).Port
+		if err := SaveTunnel(&TunnelInfo{Context: "kind-local", Namespace: namespace, Port: port}); err != nil {
+			t.Fatal(err)
+		}
+		urls[namespace] = fmt.Sprintf("http://127.0.0.1:%d", port)
+	}
+	// Without FromEnv, neither variable decides which installation is reached.
+	t.Setenv("AX_SERVER", "http://explicit:8080")
+	t.Setenv("AX_SYSTEM_NAMESPACE", "ax-remote")
+
+	// Each namespace has its own tunnel.
+	for _, namespace := range []string{"", "ax-remote"} {
+		if got, err := EnsureServerURL(context.Background(), Options{Context: "kind-local", Namespace: namespace}); err != nil || got != urls[namespace] {
+			t.Errorf("EnsureServerURL(namespace %q) = %q, %v; want %q", namespace, got, err, urls[namespace])
+		}
+	}
+
+	// Even with FromEnv, an explicit Context beats AX_SERVER, while an empty
+	// Namespace falls back to AX_SYSTEM_NAMESPACE.
+	if got, err := EnsureServerURL(context.Background(), Options{Context: "kind-local", FromEnv: true}); err != nil || got != urls["ax-remote"] {
+		t.Errorf("EnsureServerURL(explicit context, FromEnv) = %q, %v; want %q", got, err, urls["ax-remote"])
+	}
+
+	// Stopping the context's tunnels stops both.
+	if err := StopTunnelByContext("kind-local"); err != nil {
+		t.Fatal(err)
+	}
+	if tunnels, err := ListTunnels(); err != nil || len(tunnels) != 0 {
+		t.Errorf("expected no tunnels after stopping the context's, got %v, error %v", tunnels, err)
+	}
+}
+
+func TestEnsureServerURLNoContextAndFallback(t *testing.T) {
+	t.Setenv("AX_HOME", t.TempDir())
+	t.Setenv("AX_SERVER", "")
+	t.Setenv("KUBECONTEXT", "")
+	t.Setenv("KUBECONFIG", filepath.Join(t.TempDir(), "missing"))
+	t.Setenv("PATH", t.TempDir())
+
+	if got, err := EnsureServerURL(context.Background(), Options{}); !errors.Is(err, ErrNoContext) {
+		t.Fatalf("EnsureServerURL() without FallbackURL = %q, %v; want ErrNoContext", got, err)
+	}
+	if got, err := EnsureServerURL(context.Background(), Options{FallbackURL: "http://localhost:8080"}); err != nil || got != "http://localhost:8080" {
+		t.Fatalf("EnsureServerURL() with FallbackURL = %q, %v; want http://localhost:8080", got, err)
+	}
+}
+
+// The files in ~/.ax/tunnels are read and written by every binary built from
+// this package, at whatever version each was built, so their names and JSON
+// keys cannot change without breaking the others.
+func TestTunnelStateFileFormat(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("AX_HOME", home)
+	for _, tc := range []struct{ namespace, file string }{
+		{"", "kind-local.json"},
+		{"ax-system", "kind-local.json"},
+		{"ax-remote", "kind-local.ax-remote.json"},
+	} {
+		if err := SaveTunnel(&TunnelInfo{Context: "kind-local", Namespace: tc.namespace, Service: "ax-server", Port: 1, PID: 2}); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(home, "tunnels", tc.file))
+		if err != nil {
+			t.Errorf("namespace %q: %v", tc.namespace, err)
+			continue
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(data, &fields); err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for k := range fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		if got, want := fmt.Sprint(keys), "[context created_at namespace pid port service]"; got != want {
+			t.Errorf("namespace %q: keys of %s = %s, want %s", tc.namespace, tc.file, got, want)
+		}
+	}
+}
+
+func TestEnsureServerURLWithoutKubectl(t *testing.T) {
+	// No tunnel is recorded, so one has to be started, and no kubectl is
+	// installed. With no resolver given, nothing is downloaded.
+	home := t.TempDir()
+	t.Setenv("AX_HOME", home)
+	t.Setenv("PATH", t.TempDir())
+	_, err := EnsureServerURL(context.Background(), Options{Context: "kind-local"})
+	if !errors.Is(err, ErrKubectlNotFound) {
+		t.Fatalf("EnsureServerURL() error = %v, want ErrKubectlNotFound", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "bin", "kubectl")); !os.IsNotExist(err) {
+		t.Errorf("kubectl was installed into AX_HOME: stat error %v", err)
+	}
+}
+
+func TestEnsureServerURLCancel(t *testing.T) {
+	// kubectl never reports a forwarded port. Cancelling the context returns
+	// before the wait for the port ends, and records no tunnel.
+	t.Setenv("AX_HOME", t.TempDir())
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := EnsureServerURL(ctx, Options{Context: "kind-local"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("EnsureServerURL() error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Errorf("EnsureServerURL() returned after %v, want soon after the 200ms deadline", elapsed)
+	}
+	if tunnels, err := ListTunnels(); err != nil || len(tunnels) != 0 {
+		t.Errorf("ListTunnels() = %v, %v; want no tunnel recorded", tunnels, err)
+	}
+}
+
+func TestEnsureServerURLUsesKubectlResolver(t *testing.T) {
+	// The caller's resolver decides which kubectl runs, and its error is
+	// returned as is.
+	t.Setenv("AX_HOME", t.TempDir())
+	want := errors.New("download failed")
+	called := false
+	_, err := EnsureServerURL(context.Background(), Options{
+		Context: "kind-local",
+		Kubectl: func(context.Context) (string, error) {
+			called = true
+			return "", want
+		},
+	})
+	if !called || !errors.Is(err, want) {
+		t.Fatalf("EnsureServerURL() called resolver = %v, error = %v; want the resolver's error", called, err)
+	}
+}
+
+// TestPortForwardWaitsForSlowKubectl reproduces kubectl taking longer than
+// upstream's 5s (EnsureServerURL) and 8s (PortForward) limits to print its
+// listen line, as it does when an exec credential plugin such as tsh is slow.
 func TestPortForwardWaitsForSlowKubectl(t *testing.T) {
 	if testing.Short() {
 		t.Skip("waits 9s for a fake kubectl")
@@ -81,12 +231,9 @@ func TestPortForwardWaitsForSlowKubectl(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
 
-	useFakeKubectl(t, fmt.Sprintf("sleep 9\necho 'Forwarding from 127.0.0.1:%s -> 8080'\nexec sleep 60", u.Port()))
+	useFakeKubectl(t, fmt.Sprintf("sleep 9\necho 'Forwarding from 127.0.0.1:%d -> 8080'\nexec sleep 60", port))
 	const kubeContext = "slow-kubectl"
 
 	var wg sync.WaitGroup
@@ -94,27 +241,27 @@ func TestPortForwardWaitsForSlowKubectl(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		start := time.Now()
-		got, err := EnsureServerURL(Options{Context: kubeContext})
+		got, err := EnsureServerURL(context.Background(), Options{Context: kubeContext})
 		if err != nil {
 			t.Errorf("EnsureServerURL after %s: %v", time.Since(start), err)
 			return
 		}
 		defer func() { _ = StopTunnelByContext(kubeContext) }()
-		if want := "http://127.0.0.1:" + u.Port(); got != want {
+		if want := fmt.Sprintf("http://127.0.0.1:%d", port); got != want {
 			t.Errorf("EnsureServerURL = %q, want %q", got, want)
 		}
 	}()
 	go func() {
 		defer wg.Done()
 		start := time.Now()
-		port, cleanup, err := PortForward(context.Background(), kubeContext, "ate-system", "svc/atenet-router", 443)
+		got, cleanup, err := PortForward(context.Background(), nil, kubeContext, "ate-system", "svc/atenet-router", 443)
 		if err != nil {
 			t.Errorf("PortForward after %s: %v", time.Since(start), err)
 			return
 		}
 		defer cleanup()
-		if fmt.Sprint(port) != u.Port() {
-			t.Errorf("PortForward port = %d, want %s", port, u.Port())
+		if got != port {
+			t.Errorf("PortForward port = %d, want %d", got, port)
 		}
 	}()
 	wg.Wait()
@@ -128,7 +275,7 @@ func TestPortForwardFailsFastWhenKubectlExits(t *testing.T) {
 	const limit = 10 * time.Second
 
 	start := time.Now()
-	_, err := EnsureServerURL(Options{Context: kubeContext})
+	_, err := EnsureServerURL(context.Background(), Options{Context: kubeContext})
 	if err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Errorf("EnsureServerURL error = %v, want kubectl's forbidden error", err)
 	}
@@ -137,7 +284,7 @@ func TestPortForwardFailsFastWhenKubectlExits(t *testing.T) {
 	}
 
 	start = time.Now()
-	_, _, err = PortForward(context.Background(), kubeContext, "ate-system", "svc/atenet-router", 443)
+	_, _, err = PortForward(context.Background(), nil, kubeContext, "ate-system", "svc/atenet-router", 443)
 	if err == nil || !strings.Contains(err.Error(), "forbidden") {
 		t.Errorf("PortForward error = %v, want kubectl's forbidden error", err)
 	}

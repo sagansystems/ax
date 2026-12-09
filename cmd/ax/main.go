@@ -20,22 +20,23 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
-	"runtime/debug"
 	"sort"
-	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/google/ax/client"
 	"github.com/google/ax/internal/guest"
+	"github.com/google/ax/internal/install/executil"
 	"github.com/google/ax/internal/tunnel"
+	"github.com/google/ax/internal/version"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"gopkg.in/yaml.v3"
@@ -65,13 +66,31 @@ func main() {
 	// Commands that don't require an AX server connection
 	switch cmd {
 	case "version":
-		fmt.Println(versionString())
+		fmt.Printf("ax version %s (API v1alpha1)\n", version.String())
 		return
 	case "help", "-h", "--help":
 		printUsage()
 		return
 	case "ctx", "context":
-		if err := runContext(kubeContext); err != nil {
+		if err := runContext(kubeContext, cleanArgs, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	case "local":
+		if err := runLocal(axNamespace, cleanArgs); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	case "install":
+		if err := runInstall(kubeContext, axNamespace, cleanArgs); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	case "uninstall":
+		if err := runUninstall(kubeContext, axNamespace, cleanArgs); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
 		}
@@ -93,17 +112,33 @@ func main() {
 			}
 			return
 		}
+	case "promote":
+		// As for ssh, answer help and usage errors before resolving a server.
+		if flags, err := parsePromoteArgs(cleanArgs); flags.help || err != nil {
+			fmt.Println(promoteUsage)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 	}
 
+	activeTrace = startCommandTrace(cmd, opts.trace, os.Stderr)
+
 	// Resolve the AX server URL (auto-tunneling to active kube context if not explicitly set)
-	serverURL, err := tunnel.EnsureServerURL(tunnel.Options{
-		ServerURL: explicitServer,
-		Context:   kubeContext,
-		Namespace: axNamespace,
+	endResolve := activeTrace.startStep("resolve ax-server address")
+	serverURL, err := tunnel.EnsureServerURL(context.Background(), tunnel.Options{
+		ServerURL:   explicitServer,
+		Context:     kubeContext,
+		Namespace:   axNamespace,
+		FromEnv:     true,
+		FallbackURL: "http://localhost:8080",
+		Kubectl:     ensureKubectl,
 	})
+	endResolve(err)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		os.Exit(finish(activeTrace, err, os.Stderr))
 	}
 
 	switch cmd {
@@ -121,19 +156,21 @@ func main() {
 		err = runSuspend(serverURL, atespace, cleanArgs)
 	case "resume":
 		err = runResume(serverURL, atespace, cleanArgs)
+	case "promote":
+		err = runPromote(serverURL, atespace, cleanArgs)
 	case "delete":
 		err = runDelete(serverURL, atespace, cleanArgs)
 	case "ssh":
 		err = runSSH(serverURL, atespace, kubeContext, axNamespace, cleanArgs)
 	default:
+		activeTrace.end(fmt.Errorf("unknown command %q", cmd))
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
 		printUsage()
 		os.Exit(1)
 	}
 
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+	if code := finish(activeTrace, err, os.Stderr); code != 0 {
+		os.Exit(code)
 	}
 }
 
@@ -147,6 +184,7 @@ type globalArgs struct {
 	server           string
 	kubeContext      string
 	namespace        string
+	trace            bool
 }
 
 // parseGlobalArgs extracts the command name and the global flags from args. It
@@ -193,6 +231,8 @@ func parseGlobalArgs(args []string) globalArgs {
 			}
 		} else if strings.HasPrefix(arg, "--namespace=") {
 			g.namespace = strings.TrimPrefix(arg, "--namespace=")
+		} else if arg == "--trace" {
+			g.trace = true
 		} else if g.cmd == "" && !strings.HasPrefix(arg, "-") {
 			g.cmd = arg
 		} else {
@@ -209,24 +249,32 @@ Usage:
   ax [command] [flags]
 
 Available Commands:
-  apply -f <file>         Apply resources (tasks, workspaces, models) from a file or stdin
+  apply -f <file|url>     Apply resources (tasks, workspaces, gateways, models) from a file, URL, or stdin
   get tasks               List tasks
   get task <name>         Get a specific task
   get workspaces          List workspaces
   get workspace <name>    Get a specific workspace
+  get gateways            List gateways
+  get gateway <name>      Get a specific gateway
   get models              List models
   get model <name>        Get a specific model
   describe task <name>    Show detailed information about a task
   describe workspace <name> Show detailed information about a workspace
+  describe gateway <name> Show detailed information about a gateway
   describe model <name>   Show detailed information about a model
   ssh <task-name> [-- cmd] Run a command or shell inside the running task container
                           (Ctrl-C is forwarded; press it twice quickly, or Ctrl-\, to exit locally)
   suspend task <name>     Suspend execution of a task and checkpoint state
   resume task <name>      Resume execution of a suspended task
+  promote task <name> --to <context> Promote a task to another cluster
   delete task <name>      Delete a task
   delete workspace <name> Delete a workspace
+  delete gateway <name>   Delete a gateway
   delete model <name>     Delete a model
-  ctx, context            Show active Kubernetes context and AX connection
+  local <start|stop|status|delete> Manage local Kubernetes + Substrate + AX environment
+  install                 Install or upgrade AX on a Substrate cluster
+  uninstall               Uninstall AX from a Substrate cluster
+  ctx, context [name]     List or switch active Kubernetes context
   tunnel <list|stop>      Manage background tunnels to Kubernetes clusters
   version                 Print AX version
 
@@ -234,17 +282,18 @@ Flags:
   -a, --atespace string       Task atespace scope (default: "default")
   -n, --namespace string      Kubernetes namespace where AX is installed (default: "ax-system")
   --context string            Kubernetes context (defaults to active kubectx / current-context)
-  --server string             AX API server address (default: auto-detected from kube context or $AX_SERVER)`)
+  --server string             AX API server address (default: auto-detected from kube context or $AX_SERVER)
+  --trace                     Trace this command and print its trace ID to stderr`)
+}
+
+// ensureKubectl finds kubectl for the CLI's port-forwards, downloading the
+// pinned release into ~/.ax/bin when none is installed.
+func ensureKubectl(ctx context.Context) (string, error) {
+	return executil.EnsureKubectl(ctx, executil.OSRunner{}, executil.DefaultToolURLs(), os.Stderr)
 }
 
 func getAXClient(serverURL string) (v1alpha1.AXClient, *grpc.ClientConn, error) {
-	target := strings.TrimPrefix(serverURL, "http://")
-	target = strings.TrimPrefix(target, "https://")
-	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		return nil, nil, fmt.Errorf("connecting to %s: %w", target, err)
-	}
-	return v1alpha1.NewAXClient(conn), conn, nil
+	return client.Dial(context.Background(), client.Options{ServerURL: serverURL}, activeTrace.dialOptions()...)
 }
 
 // A nil atespace leaves manifest atespaces unchanged and lets the server default missing ones.
@@ -254,7 +303,7 @@ func runApply(serverURL string, atespace *string, args []string) error {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("missing required flag: -f <file>")
+		return fmt.Errorf("missing required flag: -f <file|url>")
 	}
 
 	client, conn, err := getAXClient(serverURL)
@@ -316,7 +365,11 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 		if err := setApplyAtespace(task.Metadata, atespace); err != nil {
 			return "", "", "", err
 		}
-		res, err := client.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &task})
+		// CreateTask builds a workspace snapshot when the task's profile differs
+		// from its workspace's.
+		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleRPCTimeout)
+		defer cancel()
+		res, err := client.CreateTask(createCtx, &v1alpha1.CreateTaskRequest{Task: &task})
 		if err != nil {
 			return "", "", "", err
 		}
@@ -335,7 +388,34 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 		if err != nil {
 			return "", "", "", err
 		}
-		res, err := client.UpdateWorkspace(ctx, &v1alpha1.UpdateWorkspaceRequest{Workspace: &ws})
+		if outcome == "unchanged" && existing.GetStatus().GetPhase() == v1alpha1.WorkspacePhasePreparing {
+			outcome = "configured"
+		}
+		// CreateWorkspace returns only once the workspace is pre-warmed.
+		createCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), lifecycleRPCTimeout)
+		defer cancel()
+		res, err := client.CreateWorkspace(createCtx, &v1alpha1.CreateWorkspaceRequest{Workspace: &ws})
+		return head.Kind, res.GetMetadata().GetName(), outcome, err
+
+	case v1alpha1.KindGateway:
+		var gw v1alpha1.Gateway
+		if err := doc.Decode(&gw); err != nil {
+			return "", "", "", err
+		}
+		if err := setApplyAtespace(gw.Metadata, atespace); err != nil {
+			return "", "", "", err
+		}
+		existing, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: gw.GetMetadata().GetAtespace(), Name: gw.GetMetadata().GetName()})
+		outcome, err := applyOutcome(err, existing.GetSpec(), gw.GetSpec())
+		if err != nil {
+			return "", "", "", err
+		}
+		var res *v1alpha1.Gateway
+		if outcome == "created" {
+			res, err = client.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: &gw})
+		} else {
+			res, err = client.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: &gw})
+		}
 		return head.Kind, res.GetMetadata().GetName(), outcome, err
 
 	case v1alpha1.KindModel:
@@ -357,7 +437,7 @@ func applyDocument(ctx context.Context, client v1alpha1.AXClient, doc *yaml.Node
 	case "":
 		return "", "", "", errors.New("missing kind")
 	default:
-		return "", "", "", fmt.Errorf("unsupported kind %q (expected Task, Workspace, or Model)", head.Kind)
+		return "", "", "", fmt.Errorf("unsupported kind %q (expected Task, Workspace, Gateway, or Model)", head.Kind)
 	}
 }
 
@@ -390,6 +470,23 @@ func applyOutcome(lookupErr error, existingSpec, newSpec proto.Message) (string,
 	return "configured", nil
 }
 
+// listAll returns every resource of a list, following next page tokens until
+// the last page.
+func listAll[T any](list func(pageToken string) (page []T, nextPageToken string, err error)) ([]T, error) {
+	var all []T
+	for pageToken := ""; ; {
+		page, next, err := list(pageToken)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, page...)
+		if next == "" {
+			return all, nil
+		}
+		pageToken = next
+	}
+}
+
 func runGet(serverURL, atespace string, args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("specify resource to get (e.g. 'ax get tasks' or 'ax get task <name>')")
@@ -407,50 +504,18 @@ func runGet(serverURL, atespace string, args []string) error {
 	defer cancel()
 
 	if (resource == "tasks" || resource == "task") && len(args) == 1 {
-		resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: atespace})
+		tasks, err := listAll(func(pageToken string) ([]*v1alpha1.Task, string, error) {
+			resp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: atespace, PageToken: pageToken})
+			return resp.GetTasks(), resp.GetNextPageToken(), err
+		})
 		if err != nil {
 			return fmt.Errorf("listing tasks: %w", err)
 		}
 
-		tasks := resp.Tasks
-
 		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
-		fmt.Fprintln(w, "NAME\tATESPACE\tPHASE\tACTOR\tWORKER-IP\tAGE")
+		fmt.Fprintln(w, "NAME\tATESPACE\tSTATE\tACTOR\tAGE")
 		for _, t := range tasks {
-			workerIP := ""
-			actor := ""
-			phase := v1alpha1.PhasePending
-			if t.Status != nil {
-				workerIP = t.Status.WorkerIp
-				actor = t.Status.Actor
-				if t.Status.Phase != "" {
-					phase = t.Status.Phase
-				}
-			}
-			if workerIP == "" {
-				workerIP = "<none>"
-			}
-			if actor == "" {
-				actor = "<none>"
-			}
-			age := "<unknown>"
-			name := ""
-			tAtespace := ""
-			if t.Metadata != nil {
-				name = t.Metadata.Name
-				tAtespace = t.Metadata.Atespace
-				if t.Metadata.CreateTime != nil {
-					age = formatAge(time.Since(t.Metadata.CreateTime.AsTime()))
-				}
-			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-				name,
-				tAtespace,
-				phase,
-				actor,
-				workerIP,
-				age,
-			)
+			printTaskRow(w, t)
 		}
 		return w.Flush()
 	}
@@ -466,36 +531,18 @@ func runGet(serverURL, atespace string, args []string) error {
 	}
 
 	if (resource == "workspaces" || resource == "workspace") && len(args) == 1 {
-		resp, err := client.ListWorkspaces(ctx, &v1alpha1.ListWorkspacesRequest{Atespace: atespace})
+		workspaces, err := listAll(func(pageToken string) ([]*v1alpha1.Workspace, string, error) {
+			resp, err := client.ListWorkspaces(ctx, &v1alpha1.ListWorkspacesRequest{Atespace: atespace, PageToken: pageToken})
+			return resp.GetWorkspaces(), resp.GetNextPageToken(), err
+		})
 		if err != nil {
 			return fmt.Errorf("listing workspaces: %w", err)
 		}
 
-		workspaces := resp.Workspaces
-
 		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
-		fmt.Fprintln(w, "NAME\tATESPACE\tGIT-REPOS\tMCP-SERVERS")
+		fmt.Fprintln(w, "NAME\tATESPACE\tPHASE\tGIT-REPOS\tMCP-SERVERS")
 		for _, ws := range workspaces {
-			gitCount := "0"
-			mcpCount := "0"
-			if ws.Spec != nil {
-				gitCount = fmt.Sprintf("%d", len(ws.Spec.Git))
-				if ws.Spec.Mcp != nil {
-					mcpCount = fmt.Sprintf("%d", len(ws.Spec.Mcp.Servers))
-				}
-			}
-			name := ""
-			wsAtespace := ""
-			if ws.Metadata != nil {
-				name = ws.Metadata.Name
-				wsAtespace = ws.Metadata.Atespace
-			}
-			fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
-				name,
-				wsAtespace,
-				gitCount,
-				mcpCount,
-			)
+			printWorkspaceRow(w, ws)
 		}
 		return w.Flush()
 	}
@@ -510,13 +557,55 @@ func runGet(serverURL, atespace string, args []string) error {
 		return yaml.NewEncoder(os.Stdout).Encode(ws)
 	}
 
+	if (resource == "gateways" || resource == "gateway") && len(args) == 1 {
+		gateways, err := listAll(func(pageToken string) ([]*v1alpha1.Gateway, string, error) {
+			resp, err := client.ListGateways(ctx, &v1alpha1.ListGatewaysRequest{Atespace: atespace, PageToken: pageToken})
+			return resp.GetGateways(), resp.GetNextPageToken(), err
+		})
+		if err != nil {
+			return fmt.Errorf("listing gateways: %w", err)
+		}
+
+		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
+		fmt.Fprintln(w, "NAME\tATESPACE\tEGRESS-RULES")
+		for _, gw := range gateways {
+			ruleCount := "0"
+			if gw.Spec != nil {
+				ruleCount = fmt.Sprintf("%d", len(gw.Spec.Egress))
+			}
+			name := ""
+			gwAtespace := ""
+			if gw.Metadata != nil {
+				name = gw.Metadata.Name
+				gwAtespace = gw.Metadata.Atespace
+			}
+			fmt.Fprintf(w, "%s\t%s\t%s\n",
+				name,
+				gwAtespace,
+				ruleCount,
+			)
+		}
+		return w.Flush()
+	}
+
+	if (resource == "gateway" || resource == "gateways") && len(args) >= 2 {
+		name := args[1]
+		gw, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: atespace, Name: name})
+		if err != nil {
+			return fmt.Errorf("getting gateway %q: %w", name, err)
+		}
+
+		return yaml.NewEncoder(os.Stdout).Encode(gw)
+	}
+
 	if (resource == "models" || resource == "model") && len(args) == 1 {
-		resp, err := client.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: atespace})
+		models, err := listAll(func(pageToken string) ([]*v1alpha1.Model, string, error) {
+			resp, err := client.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: atespace, PageToken: pageToken})
+			return resp.GetModels(), resp.GetNextPageToken(), err
+		})
 		if err != nil {
 			return fmt.Errorf("listing models: %w", err)
 		}
-
-		models := resp.Models
 
 		w := tabwriter.NewWriter(os.Stdout, 0, 8, 3, ' ', 0)
 		fmt.Fprintln(w, "NAME\tATESPACE\tPROVIDER\tMODEL")
@@ -558,7 +647,7 @@ func runGet(serverURL, atespace string, args []string) error {
 
 func runDescribe(serverURL, atespace string, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: ax describe <task|workspace|model> <name>")
+		return fmt.Errorf("usage: ax describe <task|workspace|gateway|model> <name>")
 	}
 	kind := strings.ToLower(args[0])
 	name := args[1]
@@ -613,61 +702,45 @@ func runDescribe(serverURL, atespace string, args []string) error {
 		return nil
 	}
 
+	if kind == "gateway" || kind == "gateways" {
+		gw, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: atespace, Name: name})
+		if err != nil {
+			return fmt.Errorf("getting gateway %q: %w", name, err)
+		}
+
+		gwName := ""
+		gwAtespace := ""
+		if gw.Metadata != nil {
+			gwName = gw.Metadata.Name
+			gwAtespace = gw.Metadata.Atespace
+		}
+		fmt.Printf("Name:         %s\n", gwName)
+		fmt.Printf("Atespace:     %s\n", gwAtespace)
+		if gw.Spec != nil {
+			if len(gw.Spec.Egress) > 0 {
+				fmt.Println("Egress Rules:")
+				for _, rule := range gw.Spec.Egress {
+					if rule.Http != nil {
+						fmt.Printf("  - http: %s\n", strings.Join(rule.Http.Hostnames, ", "))
+					}
+					if rule.Https != nil {
+						fmt.Printf("  - https: %s\n", strings.Join(rule.Https.Hostnames, ", "))
+					}
+					if rule.TlsPassthrough != nil {
+						fmt.Printf("  - tlsPassthrough: %s\n", strings.Join(rule.TlsPassthrough.Hostnames, ", "))
+					}
+				}
+			}
+		}
+		return nil
+	}
+
 	if kind == "workspace" || kind == "workspaces" {
 		ws, err := client.GetWorkspace(ctx, &v1alpha1.GetWorkspaceRequest{Atespace: atespace, Name: name})
 		if err != nil {
 			return fmt.Errorf("getting workspace %q: %w", name, err)
 		}
-
-		wsName := ""
-		wsAtespace := ""
-		if ws.Metadata != nil {
-			wsName = ws.Metadata.Name
-			wsAtespace = ws.Metadata.Atespace
-		}
-		fmt.Printf("Name:         %s\n", wsName)
-		fmt.Printf("Atespace:     %s\n", wsAtespace)
-		if ws.Spec != nil {
-			if len(ws.Spec.Git) > 0 {
-				fmt.Println("Git Repositories:")
-				for _, g := range ws.Spec.Git {
-					branch := g.Branch
-					if branch == "" {
-						branch = "main"
-					}
-					fmt.Printf("  - %s (%s, branch: %s)\n", g.Name, g.Repo, branch)
-				}
-			}
-			if ws.Spec.Mcp != nil {
-				if len(ws.Spec.Mcp.Registries) > 0 {
-					fmt.Println("MCP Registries:")
-					for _, r := range ws.Spec.Mcp.Registries {
-						fmt.Printf("  - Provider: %s, Query: %q\n", r.Provider, r.Query)
-					}
-				}
-				if len(ws.Spec.Mcp.Servers) > 0 {
-					fmt.Println("MCP Servers:")
-					for _, s := range ws.Spec.Mcp.Servers {
-						if s.Endpoint != "" {
-							fmt.Printf("  - %s: %s\n", s.Name, s.Endpoint)
-						} else {
-							fmt.Printf("  - %s: %s %v\n", s.Name, s.Command, s.Args)
-						}
-					}
-				}
-			}
-			if ws.Spec.Skills != nil {
-				if len(ws.Spec.Skills.Registries) > 0 {
-					fmt.Println("Skill Registries:")
-					for _, r := range ws.Spec.Skills.Registries {
-						fmt.Printf("  - Provider: %s, Query: %q\n", r.Provider, r.Query)
-					}
-				}
-				if ws.Spec.Skills.Path != "" {
-					fmt.Printf("Skills Path:      %s\n", ws.Spec.Skills.Path)
-				}
-			}
-		}
+		describeWorkspace(os.Stdout, ws)
 		return nil
 	}
 
@@ -675,66 +748,14 @@ func runDescribe(serverURL, atespace string, args []string) error {
 	if err != nil {
 		return fmt.Errorf("getting task %q: %w", name, err)
 	}
-
-	taskName := ""
-	taskAtespace := ""
-	if task.Metadata != nil {
-		taskName = task.Metadata.Name
-		taskAtespace = task.Metadata.Atespace
-	}
-	phase := ""
-	actor := ""
-	workerIP := ""
-	var conditions []*v1alpha1.Condition
-	if task.Status != nil {
-		phase = task.Status.Phase
-		actor = task.Status.Actor
-		workerIP = task.Status.WorkerIp
-		conditions = task.Status.Conditions
-	}
-
-	fmt.Printf("Name:         %s\n", taskName)
-	fmt.Printf("Atespace:     %s\n", taskAtespace)
-	fmt.Printf("Phase:        %s\n", phase)
-	fmt.Printf("Actor:        %s\n", actor)
-	fmt.Printf("Worker IP:    %s\n", workerIP)
-	if task.Spec != nil {
-		if ref := task.Spec.GetWorkspace(); ref != nil {
-			fmt.Printf("Workspace:    %s  path=%s\n", ref.Name, task.Spec.WorkspacePath())
-		}
-		if task.Spec.Image != "" {
-			fmt.Printf("Image:        %s\n", task.Spec.Image)
-		}
-		if len(task.Spec.Command) > 0 {
-			fmt.Printf("Command:      %v\n", task.Spec.Command)
-		}
-		if config := task.Spec.GetConfig().AsMap(); len(config) > 0 {
-			if out, err := yaml.Marshal(config); err == nil {
-				fmt.Println("Config:")
-				for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
-					fmt.Printf("  %s\n", line)
-				}
-			}
-		}
-	}
-
-	if len(conditions) > 0 {
-		fmt.Println("\nConditions:")
-		w := tabwriter.NewWriter(os.Stdout, 0, 8, 2, ' ', 0)
-		fmt.Fprintln(w, "  TYPE\tSTATUS\tREASON\tMESSAGE")
-		for _, c := range conditions {
-			fmt.Fprintf(w, "  %s\t%s\t%s\t%s\n", c.Type, c.Status, c.Reason, c.Message)
-		}
-		_ = w.Flush()
-	}
-
+	describeTask(os.Stdout, task)
 	return nil
 }
 
 // runDelete removes one resource by kind and name.
 func runDelete(serverURL, atespace string, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("usage: ax delete <task|workspace|model> <name>")
+		return fmt.Errorf("usage: ax delete <task|workspace|gateway|model> <name>")
 	}
 	kind, err := normalizeKind(args[0])
 	if err != nil {
@@ -767,6 +788,8 @@ func deleteResource(ctx context.Context, client v1alpha1.AXClient, kind, atespac
 		_, err = client.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Atespace: atespace, Name: name})
 	case v1alpha1.KindWorkspace:
 		_, err = client.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Atespace: atespace, Name: name})
+	case v1alpha1.KindGateway:
+		_, err = client.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Atespace: atespace, Name: name})
 	case v1alpha1.KindModel:
 		_, err = client.DeleteModel(ctx, &v1alpha1.DeleteModelRequest{Atespace: atespace, Name: name})
 	default:
@@ -788,37 +811,101 @@ func normalizeKind(kind string) (string, error) {
 		return v1alpha1.KindTask, nil
 	case "workspace":
 		return v1alpha1.KindWorkspace, nil
+	case "gateway":
+		return v1alpha1.KindGateway, nil
 	case "model":
 		return v1alpha1.KindModel, nil
 	case "":
 		return "", errors.New("missing kind")
 	default:
-		return "", fmt.Errorf("unsupported kind %q (expected task, workspace, or model)", kind)
+		return "", fmt.Errorf("unsupported kind %q (expected task, workspace, gateway, or model)", kind)
 	}
 }
 
-// manifestFromArgs returns the manifest named by -f/--file (or stdin for "-").
-// ok is false when no -f flag is present.
+const (
+	manifestFetchTimeout = 30 * time.Second
+	maxManifestBytes     = 4 << 20
+)
+
+var manifestHTTPClient = &http.Client{
+	Timeout:       manifestFetchTimeout,
+	CheckRedirect: checkManifestRedirect,
+}
+
+func checkManifestRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if len(via) > 0 && strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing redirect from https to %q", req.URL.Scheme)
+	}
+	return nil
+}
+
+// manifestFromArgs returns the manifest named by -f/--file (a file path,
+// http/https URL, or "-" for stdin). ok is false when no -f flag is present.
 func manifestFromArgs(args []string) (data []byte, ok bool, err error) {
 	for i := 0; i < len(args); i++ {
 		if args[i] != "-f" && args[i] != "--file" {
 			continue
 		}
 		if i+1 >= len(args) {
-			return nil, true, errors.New("-f requires a file path (or - for stdin)")
+			return nil, true, errors.New("-f requires a file path, URL, or - for stdin")
 		}
 		path := args[i+1]
-		if path == "-" {
-			data, err = io.ReadAll(os.Stdin)
-		} else {
-			data, err = os.ReadFile(path)
-		}
+		data, err = readManifest(path)
 		if err != nil {
-			return nil, true, fmt.Errorf("reading %s: %w", path, err)
+			return nil, true, fmt.Errorf("reading %s: %w", manifestSourceLabel(path), err)
 		}
 		return data, true, nil
 	}
 	return nil, false, nil
+}
+
+func manifestSourceLabel(path string) string {
+	if isManifestURL(path) {
+		if u, err := url.Parse(path); err == nil {
+			return u.Redacted()
+		}
+	}
+	return path
+}
+
+func readManifest(path string) ([]byte, error) {
+	switch {
+	case path == "-":
+		return io.ReadAll(os.Stdin)
+	case isManifestURL(path):
+		return fetchManifest(path)
+	default:
+		return os.ReadFile(path)
+	}
+}
+
+func isManifestURL(path string) bool {
+	return (len(path) >= 7 && strings.EqualFold(path[:7], "http://")) ||
+		(len(path) >= 8 && strings.EqualFold(path[:8], "https://"))
+}
+
+func fetchManifest(rawURL string) ([]byte, error) {
+	resp, err := manifestHTTPClient.Get(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %s", strings.TrimSpace(resp.Status))
+	}
+	// Read one byte past maxManifestBytes so oversized bodies fail instead of
+	// silently truncating mid-stream.
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxManifestBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxManifestBytes {
+		return nil, fmt.Errorf("manifest exceeds %d bytes", maxManifestBytes)
+	}
+	return data, nil
 }
 
 // lifecycleRPCTimeout bounds suspend/resume RPCs, which wait for Substrate to
@@ -904,26 +991,61 @@ func formatAge(d time.Duration) string {
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
 }
 
-func runContext(kubeContext string) error {
-	ctxName, err := tunnel.CurrentContext(kubeContext)
-	if err != nil || ctxName == "" {
-		fmt.Println("No active Kubernetes context detected.")
-		fmt.Println("Fallback server: http://localhost:8080 (or set $AX_SERVER / --server)")
+func runContext(kubeContext string, args []string, out io.Writer) error {
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
+		fmt.Fprintln(out, "Usage:\n  ax ctx              List Kubernetes contexts and active AX tunnel status\n  ax ctx <name>       Switch active Kubernetes context in kubeconfig")
+		return nil
+	}
+	if len(args) > 1 {
+		return fmt.Errorf("too many arguments (usage: ax ctx [context-name])")
+	}
+	if len(args) == 1 {
+		if err := tunnel.SetCurrentContext(args[0]); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Switched to context %q.\n", args[0])
 		return nil
 	}
 
-	fmt.Printf("Active Kubernetes Context: %s\n", ctxName)
-	if t, err := tunnel.GetTunnel(ctxName); err == nil && t != nil {
-		status := "Healthy"
-		if !tunnel.IsTunnelHealthy(t.Port) {
-			status = "Stale / Not responding"
+	entries, err := tunnel.ListContexts(kubeContext)
+	if err != nil || len(entries) == 0 {
+		ctxName, _ := tunnel.CurrentContext(kubeContext)
+		if ctxName == "" {
+			fmt.Fprintln(out, "No active Kubernetes context detected.")
+			fmt.Fprintln(out, "Fallback server: http://localhost:8080 (or set $AX_SERVER / --server)")
+			return nil
 		}
-		fmt.Printf("AX Tunnel:                 http://127.0.0.1:%d -> %s/svc/%s:8080 (PID: %d, %s)\n",
-			t.Port, t.Namespace, t.Service, t.PID, status)
-	} else {
-		fmt.Println("AX Tunnel:                 No background tunnel running (will auto-connect on next command)")
+		fmt.Fprintf(out, "Active Kubernetes Context: %s\n", ctxName)
+		return nil
 	}
-	return nil
+
+	// A context has a tunnel for each namespace AX has been reached in.
+	tunnels, _ := tunnel.ListTunnels()
+	w := tabwriter.NewWriter(out, 0, 8, 2, ' ', 0)
+	fmt.Fprintln(w, "CURRENT\tNAME\tCLUSTER\tAX TUNNEL")
+	for _, e := range entries {
+		cur := ""
+		if e.Current {
+			cur = "*"
+		}
+		var tunDescs []string
+		for _, t := range tunnels {
+			if t.Context != e.Name {
+				continue
+			}
+			status := "Healthy"
+			if !tunnel.IsTunnelHealthy(t.Port) {
+				status = "Stale"
+			}
+			tunDescs = append(tunDescs, fmt.Sprintf("127.0.0.1:%d -> %s/%s (%s)", t.Port, t.Namespace, t.Service, status))
+		}
+		tunDesc := "-"
+		if len(tunDescs) > 0 {
+			tunDesc = strings.Join(tunDescs, ", ")
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", cur, e.Name, e.Cluster, tunDesc)
+	}
+	return w.Flush()
 }
 
 func runTunnel(args []string) error {
@@ -1044,31 +1166,21 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 		return fmt.Errorf("task %q has no status available", taskName)
 	}
 
-	if task.Status.Phase != v1alpha1.PhaseRunning {
-		return fmt.Errorf("task %q is in phase %q (must be Running to ssh)", taskName, task.Status.Phase)
+	if task.Status.GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		return fmt.Errorf("task %q is in state %q (must be Running to ssh)", taskName, v1alpha1.FormatTaskState(task))
 	}
 
 	if !task.GetSpec().GetDebug() {
 		return fmt.Errorf("task %q does not expose guest services; set spec.debug: true and re-apply to enable ax ssh", taskName)
 	}
 
-	workerIP := task.Status.WorkerIp
-	if workerIP == "" {
-		return fmt.Errorf("task %q has no worker IP assigned", taskName)
+	actor := task.Status.GetActor()
+	if actor == "" {
+		return fmt.Errorf("task %q has no actor assigned", taskName)
 	}
 
-	// The runner serves guest services on port 80 unless the worker IP says otherwise.
-	host := workerIP
-	port := 80
-	if h, p, err := net.SplitHostPort(workerIP); err == nil {
-		host = h
-		if parsedPort, err := strconv.Atoi(p); err == nil {
-			port = parsedPort
-		}
-	}
-
-	targetActor := fmt.Sprintf("%s/%s", task.Metadata.Atespace, task.Status.Actor)
-	guestClient, cleanup, err := dialGuest(host, port, targetActor, kubeContext, axNamespace)
+	targetActor := fmt.Sprintf("%s/%s", task.GetMetadata().GetAtespace(), actor)
+	guestClient, cleanup, err := dialGuest(targetActor, kubeContext, axNamespace)
 	if err != nil {
 		return err
 	}
@@ -1091,6 +1203,7 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 	defer signal.Stop(rawSigs)
 	sigs := escalateInterrupts(rawSigs, interruptExitWindow, func() {
 		fmt.Fprintln(os.Stderr, "\nax ssh: interrupted twice, exiting")
+		activeTrace.endWithin(errors.New("ax ssh: interrupted twice"), interruptFlushTimeout)
 		os.Exit(130)
 	})
 
@@ -1106,21 +1219,19 @@ func runSSH(serverURL, atespace, kubeContext, axNamespace string, args []string)
 	}
 
 	if exitCode != 0 {
-		os.Exit(exitCode)
+		return exitCodeError{code: exitCode}
 	}
 
 	return nil
 }
 
-func dialGuest(host string, port int, targetActor, kubeContext, axNamespace string) (*guest.Client, func(), error) {
-	// 1. Connect directly if worker IP is reachable (e.g. within cluster or local mesh).
-	d := net.Dialer{Timeout: 500 * time.Millisecond}
-	guestEndpoint := net.JoinHostPort(host, fmt.Sprint(port))
-	if testConn, err := d.Dial("tcp", guestEndpoint); err == nil {
-		_ = testConn.Close()
-		client, err := guest.Dial(guestEndpoint)
+func dialGuest(targetActor, kubeContext, axNamespace string) (*guest.Client, func(), error) {
+	// 1. Connect directly to ATENET_ROUTER_ADDR when set (e.g. in-cluster).
+	if routerAddr := os.Getenv("ATENET_ROUTER_ADDR"); routerAddr != "" {
+		addr := strings.TrimPrefix(strings.TrimPrefix(routerAddr, "http://"), "https://")
+		client, err := guest.Dial(addr, targetActor)
 		if err != nil {
-			return nil, nil, fmt.Errorf("connecting to guest at %s: %w", guestEndpoint, err)
+			return nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", addr, err)
 		}
 		return client, nil, nil
 	}
@@ -1137,12 +1248,12 @@ func dialGuest(host string, port int, targetActor, kubeContext, axNamespace stri
 		return client, cleanup, nil
 	}
 
-	localPort, cleanup, err := tunnel.PortForward(context.Background(), kubeContext, "ate-system", "svc/atenet-router", 80)
+	localPort, cleanup, err := tunnel.PortForward(context.Background(), ensureKubectl, kubeContext, "ate-system", "svc/atenet-router", 80)
 	if err != nil {
 		return nil, nil, fmt.Errorf("establishing port-forward to atenet-router: %w (%v)", err, setupErr)
 	}
 	routerEndpoint := fmt.Sprintf("127.0.0.1:%d", localPort)
-	client, err = guest.DialTarget(routerEndpoint, targetActor)
+	client, err = guest.Dial(routerEndpoint, targetActor)
 	if err != nil {
 		cleanup()
 		return nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", routerEndpoint, err)
@@ -1151,16 +1262,16 @@ func dialGuest(host string, port int, targetActor, kubeContext, axNamespace stri
 }
 
 func dialRouterTLS(targetActor, kubeContext, axNamespace string) (client *guest.Client, cleanup func(), setupErr, dialErr error) {
-	tlsCfg, err := tunnel.RouterTLSConfig(context.Background(), kubeContext, axNamespace, "ax-server")
+	tlsCfg, err := tunnel.RouterTLSConfig(context.Background(), ensureKubectl, kubeContext, axNamespace, "ax-server")
 	if err != nil {
 		return nil, nil, fmt.Errorf("mTLS setup error: %w", err), nil
 	}
-	localPort, cleanup, err := tunnel.PortForward(context.Background(), kubeContext, "ate-system", "svc/atenet-router", 443)
+	localPort, cleanup, err := tunnel.PortForward(context.Background(), ensureKubectl, kubeContext, "ate-system", "svc/atenet-router", 443)
 	if err != nil {
 		return nil, nil, fmt.Errorf("port 443 forward error: %w", err), nil
 	}
 	routerEndpoint := fmt.Sprintf("127.0.0.1:%d", localPort)
-	client, err = guest.DialTargetTLS(routerEndpoint, targetActor, tlsCfg)
+	client, err = guest.DialTLS(routerEndpoint, targetActor, tlsCfg)
 	if err != nil {
 		cleanup()
 		return nil, nil, nil, fmt.Errorf("connecting to guest via atenet-router at %s: %w", routerEndpoint, err)
@@ -1201,32 +1312,4 @@ func escalateInterrupts(in <-chan os.Signal, window time.Duration, exit func()) 
 func stdinIsTerminal() bool {
 	fi, err := os.Stdin.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
-}
-
-func versionString() string {
-	v := "ax version v1alpha1"
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		return v
-	}
-	var rev string
-	var dirty bool
-	for _, s := range info.Settings {
-		switch s.Key {
-		case "vcs.revision":
-			rev = s.Value
-		case "vcs.modified":
-			dirty = s.Value == "true"
-		}
-	}
-	if rev == "" {
-		return v
-	}
-	if len(rev) > 8 {
-		rev = rev[:8]
-	}
-	if dirty {
-		rev += "-dirty"
-	}
-	return v + " " + rev
 }

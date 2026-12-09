@@ -8,4 +8,4 @@ Fork changes that belong in `google/ax`. Each file below is written so it can be
 | [Apply an updated Gateway to the running tasks that bind it](gateway-update-running-tasks.md) | held | `7300528` (resume), `946e837` (update), `97bb86c` (lock wait), `61f2448` (E2E) |
 | [Restrict the locks primary key upgrade to AX's own table](locks-migration-schema.md) | held | `bfb1452` |
 
-The commits were squash-merged into `gladly/ax-v0.4.0` by sagansystems/ax#19 and stay reachable through that pull request.
+The commits were squash-merged into `gladly/ax-v0.4.0` by sagansystems/ax#20 and stay reachable through that pull request.

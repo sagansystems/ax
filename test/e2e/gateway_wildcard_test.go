@@ -101,8 +101,10 @@ func TestE2E_GatewayWildcard(t *testing.T) {
 	expectReachable(t, ns, task, "https://"+hostA+"/", resumeSettleWait)
 
 	// The sandbox connects to a public address, so the request reaches the
-	// egress gateway, which resolves the name itself.
-	public := strings.Fields(env.ssh(t, ns, task, "getent hosts "+hostA))[0]
+	// egress gateway, which resolves the name itself. IPv4 only: the host may
+	// have no IPv6 route.
+	public := strings.Fields(env.ssh(t, ns, task, "getent ahostsv4 "+hostA))[0]
+	t.Logf("sending the address filter checks to %s (%s)", public, hostA)
 	for _, name := range []string{"169.254.169.254.nip.io", "127.0.0.1.nip.io", "169.254.1.1.nip.io", "localhost"} {
 		if got := egressStatus(t, ns, task, "--resolve "+name+":80:"+public+" http://"+name+"/latest/meta-data/"); !strings.HasPrefix(got, "403") {
 			t.Errorf("GET http://%s via the gateway = %q, want 403", name, got)

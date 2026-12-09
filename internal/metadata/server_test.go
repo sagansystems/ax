@@ -12,10 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package metadata_test
+package metadata
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -24,7 +25,6 @@ import (
 	"time"
 
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
-	"github.com/google/ax/internal/metadata"
 	"github.com/google/ax/pkg/apis/v1alpha1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -38,14 +38,14 @@ func TestMetadataServer(t *testing.T) {
 		Metadata: &v1alpha1.ObjectMeta{
 			Name:     "task123",
 			Atespace: "default",
+			Uid:      "550e8400-e29b-41d4-a716-446655440000",
 		},
 		Spec: &v1alpha1.TaskSpec{
-			Image: "ghcr.io/test/img",
-			Debug: true,
+			Profile: &v1alpha1.Profile{Image: "ghcr.io/test/img"},
+			Debug:   true,
 		},
 		Status: &v1alpha1.TaskStatus{
-			Id:    "task-task123-1",
-			Phase: "Running",
+			State: v1alpha1.TaskState_TASK_STATE_RUNNING,
 		},
 	}
 
@@ -59,7 +59,7 @@ func TestMetadataServer(t *testing.T) {
 		Spec: &v1alpha1.WorkspaceSpec{},
 	}
 
-	srv := metadata.NewServer(0, task, ws)
+	srv := NewServer(0, task, ws)
 	if err := srv.Start(); err != nil {
 		t.Fatalf("failed to start server: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestMetadataServer(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 
 	// Test /healthz
-	resp, err := http.Get("http://" + srv.ProbeAddr() + "/healthz")
+	resp, err := http.Get("http://" + srv.probeAddr + "/healthz")
 	if err != nil {
 		t.Fatalf("healthz request failed: %v", err)
 	}
@@ -78,7 +78,7 @@ func TestMetadataServer(t *testing.T) {
 	}
 
 	// Test /readyz before workspace ready
-	resp, err = http.Get("http://" + srv.ProbeAddr() + "/readyz")
+	resp, err = http.Get("http://" + srv.probeAddr + "/readyz")
 	if err != nil {
 		t.Fatalf("readyz request failed: %v", err)
 	}
@@ -90,12 +90,40 @@ func TestMetadataServer(t *testing.T) {
 	srv.SetWorkspaceReady(true)
 
 	// Test /readyz after workspace ready
-	resp, err = http.Get("http://" + srv.ProbeAddr() + "/readyz")
+	resp, err = http.Get("http://" + srv.probeAddr + "/readyz")
 	if err != nil {
 		t.Fatalf("readyz request failed: %v", err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK after setup, got %d", resp.StatusCode)
+	}
+
+	// Test /readyz?check=workspace gated independently from /readyz
+	srv.SetWorkspaceCheckReady(false)
+	resp, err = http.Get("http://" + srv.probeAddr + "/readyz")
+	if err != nil {
+		t.Fatalf("readyz request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /readyz when checkReady=false, got %d", resp.StatusCode)
+	}
+	resp, err = http.Get("http://" + srv.probeAddr + "/readyz?check=workspace")
+	if err != nil {
+		t.Fatalf("readyz?check=workspace request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on /readyz?check=workspace when checkReady=false, got %d", resp.StatusCode)
+	}
+	srv.SetWorkspaceCheckReady(true)
+	resp, err = http.Get("http://" + srv.probeAddr + "/readyz?check=workspace")
+	if err != nil {
+		t.Fatalf("readyz?check=workspace request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on /readyz?check=workspace when checkReady=true, got %d", resp.StatusCode)
 	}
 
 	// Test /metadata/v1alpha1/ax/task
@@ -130,7 +158,7 @@ func TestMetadataServer(t *testing.T) {
 	}
 
 	// Test multiplexed gRPC ProcessService on the same port
-	grpcConn, err := grpc.NewClient(srv.ProbeAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	grpcConn, err := grpc.NewClient(srv.probeAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("dialing gRPC: %v", err)
 	}
@@ -154,10 +182,10 @@ func TestMetadataServer(t *testing.T) {
 func TestMetadataServer_GuestServicesRequireDebug(t *testing.T) {
 	task := &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "no-debug", Atespace: "default"},
-		Spec:     &v1alpha1.TaskSpec{Image: "ghcr.io/test/img"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/test/img"}},
 	}
 
-	srv := metadata.NewServer(0, task, nil)
+	srv := NewServer(0, task, nil)
 	if err := srv.Start(); err != nil {
 		t.Fatalf("failed to start server: %v", err)
 	}
@@ -175,7 +203,7 @@ func TestMetadataServer_GuestServicesRequireDebug(t *testing.T) {
 	}
 
 	// Guest gRPC is not served.
-	grpcConn, err := grpc.NewClient(srv.ProbeAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	grpcConn, err := grpc.NewClient(srv.probeAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		t.Fatalf("failed to create grpc client: %v", err)
 	}
@@ -194,10 +222,10 @@ func TestMetadataServer_GuestServicesRequireDebug(t *testing.T) {
 func TestMetadataServer_MetadataOnlyOnLoopback(t *testing.T) {
 	task := &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "loopback", Atespace: "default"},
-		Spec:     &v1alpha1.TaskSpec{Image: "ghcr.io/test/img"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "ghcr.io/test/img"}},
 	}
 
-	srv := metadata.NewServer(0, task, nil)
+	srv := NewServer(0, task, nil)
 	if err := srv.Start(); err != nil {
 		t.Fatalf("failed to start server: %v", err)
 	}
@@ -214,7 +242,7 @@ func TestMetadataServer_MetadataOnlyOnLoopback(t *testing.T) {
 
 	// The metadata endpoints are not served on the probe port.
 	for _, path := range []string{"/metadata/v1alpha1/ax/task", "/metadata/v1alpha1/ax/workspace"} {
-		resp, err := http.Get("http://" + srv.ProbeAddr() + path)
+		resp, err := http.Get("http://" + srv.probeAddr + path)
 		if err != nil {
 			t.Fatalf("request to probe port failed: %v", err)
 		}
@@ -244,5 +272,96 @@ func TestMetadataServer_MetadataOnlyOnLoopback(t *testing.T) {
 	}
 	if !checked {
 		t.Log("no non-loopback IPv4 address found; skipped the external address check")
+	}
+}
+
+func TestMetadataServer_Pushes(t *testing.T) {
+	srv := NewServer(0, nil, nil, ServerOptions{AcceptPushes: true})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+	base := "http://" + srv.probeAddr
+
+	post := func(path, body string) int {
+		t.Helper()
+		resp, err := http.Post(base+path, "application/yaml", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	recv := func() Push {
+		t.Helper()
+		select {
+		case p := <-srv.Pushes():
+			return p
+		case <-time.After(5 * time.Second):
+			t.Fatal("no push delivered")
+			return Push{}
+		}
+	}
+
+	wsYAML := "metadata: {atespace: default, name: ws1, uid: w1}\nspec: {}\n"
+	if code := post(v1alpha1.RunnerSetupPath, "{not yaml"); code != http.StatusBadRequest {
+		t.Fatalf("bad setup body: got %d, want 400", code)
+	}
+	if code := post(v1alpha1.RunnerSetupPath, wsYAML); code != http.StatusAccepted {
+		t.Fatalf("setup push: got %d, want 202", code)
+	}
+	if p := recv(); p.Task != nil || p.Workspace.GetMetadata().GetName() != "ws1" {
+		t.Fatalf("setup push delivered %+v", p)
+	}
+	if code := post(v1alpha1.RunnerSetupPath, wsYAML); code != http.StatusOK {
+		t.Fatalf("repeated setup push: got %d, want 200", code)
+	}
+	if code := post(v1alpha1.RunnerSetupPath, strings.Replace(wsYAML, "ws1", "ws2", 1)); code != http.StatusConflict {
+		t.Fatalf("other setup push: got %d, want 409", code)
+	}
+
+	taskYAML := "metadata: {atespace: default, name: t1, uid: u1}\nspec: {futureField: 1}\n---\n" + wsYAML
+	if code := post(v1alpha1.RunnerTaskPath, taskYAML); code != http.StatusAccepted {
+		t.Fatalf("task push: got %d, want 202", code)
+	}
+	if p := recv(); p.Task.GetMetadata().GetName() != "t1" || p.Workspace.GetMetadata().GetName() != "ws1" {
+		t.Fatalf("task push delivered %+v", p)
+	}
+	if code := post(v1alpha1.RunnerTaskPath, taskYAML); code != http.StatusOK {
+		t.Fatalf("repeated task push: got %d, want 200", code)
+	}
+	if code := post(v1alpha1.RunnerTaskPath, strings.Replace(taskYAML, "uid: u1", "uid: u2", 1)); code != http.StatusConflict {
+		t.Fatalf("task push of another uid: got %d, want 409", code)
+	}
+	if code := post(v1alpha1.RunnerSetupPath, wsYAML); code != http.StatusConflict {
+		t.Fatalf("setup push while running a task: got %d, want 409", code)
+	}
+
+	srv.SetWorkspaceReady(true)
+	srv.SetSetupFailed(errors.New("git clone failed"))
+	resp, err := http.Get(base + "/readyz?check=workspace")
+	if err != nil {
+		t.Fatalf("readyz: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusInternalServerError || !strings.Contains(string(body), "git clone failed") {
+		t.Fatalf("readyz?check=workspace after failure = %d %q, want 500 with the reason", resp.StatusCode, body)
+	}
+}
+
+func TestMetadataServer_PushesOffByDefault(t *testing.T) {
+	srv := NewServer(0, nil, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("failed to start server: %v", err)
+	}
+	defer srv.Stop(context.Background())
+	resp, err := http.Post("http://"+srv.probeAddr+v1alpha1.RunnerTaskPath, "application/yaml", strings.NewReader("metadata: {name: t1}\n"))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusOK {
+		t.Fatalf("task push without AcceptPushes: got %d, want it refused", resp.StatusCode)
 	}
 }

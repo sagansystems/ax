@@ -32,17 +32,30 @@ type Store interface {
 	SaveTask(ctx context.Context, task *v1alpha1.Task) error
 	GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error)
 	ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error)
+	// ListTaskNamesByWorkspace returns the names of tasks in atespace binding
+	// workspace. A limit <= 0 returns all matching task names.
+	ListTaskNamesByWorkspace(ctx context.Context, atespace, workspace string, limit int64) ([]string, error)
+	// ListTaskNamesByGateway returns the names of tasks in atespace binding
+	// gateway. A limit <= 0 returns all matching task names.
+	ListTaskNamesByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error)
 	UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error
 	DeleteTask(ctx context.Context, atespace, name string) error
 
 	SaveWorkspace(ctx context.Context, ws *v1alpha1.Workspace) error
 	GetWorkspace(ctx context.Context, atespace, name string) (*v1alpha1.Workspace, error)
-	ListWorkspaces(ctx context.Context, atespace string) ([]*v1alpha1.Workspace, error)
+	ListWorkspaces(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Workspace, error)
+	UpdateWorkspaceStatus(ctx context.Context, atespace, name string, status *v1alpha1.WorkspaceStatus) error
 	DeleteWorkspace(ctx context.Context, atespace, name string) error
+
+	SaveGateway(ctx context.Context, gw *v1alpha1.Gateway) error
+	GetGateway(ctx context.Context, atespace, name string) (*v1alpha1.Gateway, error)
+	ListGateways(ctx context.Context, atespace string) ([]*v1alpha1.Gateway, error)
+	DeleteGateway(ctx context.Context, atespace, name string) error
 
 	SaveModel(ctx context.Context, model *v1alpha1.Model) error
 	GetModel(ctx context.Context, atespace, name string) (*v1alpha1.Model, error)
 	ListModels(ctx context.Context, atespace string) ([]*v1alpha1.Model, error)
+	// DeleteModel returns ErrNotFound if the model does not exist.
 	DeleteModel(ctx context.Context, atespace, name string) error
 
 	Close() error

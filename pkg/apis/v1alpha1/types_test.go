@@ -36,23 +36,30 @@ func fullTask() *v1alpha1.Task {
 			Name:       "full",
 			Atespace:   "default",
 			CreateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 0, 0, 0, time.UTC)),
+			Uid:        "550e8400-e29b-41d4-a716-446655440000",
+			Labels:     map[string]string{"team": "platform"},
+			Owner:      "alice@example.com",
+			UpdateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 1, 0, 0, time.UTC)),
+			DeleteTime: timestamppb.New(time.Date(2026, 9, 19, 12, 10, 0, 0, time.UTC)),
 		},
 		Spec: &v1alpha1.TaskSpec{
-			Image:   "example.com/img:1",
-			Command: []string{"sh", "-c", "true"},
-			Env:     []*v1alpha1.EnvVar{{Name: "A", Value: "1"}},
-			Resources: &v1alpha1.ResourcesSpec{
-				Requests: &v1alpha1.ResourceList{Cpu: "500m", Memory: "1Gi"},
+			Profile: &v1alpha1.Profile{
+				Image: "example.com/img@sha256:deadbeef",
+				Resources: &v1alpha1.ResourcesSpec{
+					Limits: &v1alpha1.ResourceList{Cpu: "500m", Memory: "1Gi"},
+				},
 			},
-			Workspace:    &v1alpha1.WorkspaceRef{Name: "ws", Path: "/workspace"},
-			Debug:        true,
-			Destinations: &v1alpha1.Destinations{Allow: []string{"github"}, Deny: []string{"aws"}},
+			Commands:  []string{"sh", "-c", "true"},
+			Env:       []*v1alpha1.EnvVar{{Name: "A", Value: "1"}},
+			Workspace: &v1alpha1.WorkspaceRef{Name: "ws", Path: "/workspace"},
+			Debug:     true,
+			Goal:      &v1alpha1.Goal{Text: "Run verification suite"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
+			SessionId: "sess-123",
 		},
 		Status: &v1alpha1.TaskStatus{
-			Phase:    "Running",
-			Id:       "id-1",
 			Actor:    "actor-1",
-			WorkerIp: "10.0.0.5:80",
+			ActorUid: "actor-uid-1",
 			Conditions: []*v1alpha1.Condition{{
 				Type:       "Ready",
 				Status:     "True",
@@ -60,6 +67,12 @@ func fullTask() *v1alpha1.Task {
 				Message:    "ok",
 				UpdateTime: timestamppb.New(time.Date(2026, 9, 19, 12, 5, 0, 0, time.UTC)),
 			}},
+			State: v1alpha1.TaskState_TASK_STATE_RUNNING,
+			AteTemplate: &v1alpha1.ObjectRef{
+				Name:     "ax-3f9c1a2b5d7e9f01",
+				Atespace: "shared",
+			},
+			ResolvedArgv: []string{"sh", "-c", "true"},
 		},
 	}
 }
@@ -84,10 +97,53 @@ func TestTask_YAMLFieldNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"workerIP: 10.0.0.5:80", "updateTime: 2026-09-19T12:05:00Z", "createTime: 2026-09-19T12:00:00Z"} {
+	for _, want := range []string{
+		"createTime: 2026-09-19T12:00:00Z",
+		"updateTime: 2026-09-19T12:01:00Z",
+		"deleteTime: 2026-09-19T12:10:00Z",
+		"sessionId: sess-123",
+		"state: TASK_STATE_RUNNING",
+		"actorUid: actor-uid-1",
+		"ateTemplate:",
+		"resolvedArgv:",
+	} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("yaml missing %s:\n%s", want, out)
 		}
+	}
+}
+
+func TestTask_RejectsRemovedAndDeferredFields(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{name: "spec_image", src: "kind: Task\nspec:\n  image: alpine\n", wantErr: "image"},
+		{name: "spec_command_singular", src: "kind: Task\nspec:\n  command:\n    - sh\n", wantErr: "command"},
+		{name: "spec_resources", src: "kind: Task\nspec:\n  resources:\n    limits:\n      cpu: 1\n", wantErr: "resources"},
+		{name: "spec_budget_deferred", src: "kind: Task\nspec:\n  budget:\n    maxWallclock: 60s\n", wantErr: "budget"},
+		{name: "spec_parent_task_id_deferred", src: "kind: Task\nspec:\n  parentTaskId: p1\n", wantErr: "parentTaskId"},
+		{name: "spec_cascade_deferred", src: "kind: Task\nspec:\n  cascadeOnParentDelete: true\n", wantErr: "cascadeOnParentDelete"},
+		{name: "status_phase_removed", src: "kind: Task\nstatus:\n  phase: Running\n", wantErr: "phase"},
+		{name: "status_id_removed", src: "kind: Task\nstatus:\n  id: t-1\n", wantErr: "id"},
+		{name: "status_worker_ip_removed", src: "kind: Task\nstatus:\n  workerIP: 10.0.0.1\n", wantErr: "workerIP"},
+		{name: "status_status_detail_removed", src: "kind: Task\nstatus:\n  statusDetail:\n    detail: OOMKilled\n", wantErr: "statusDetail"},
+		{name: "status_outcome_removed", src: "kind: Task\nstatus:\n  outcome:\n    exitCode: 0\n", wantErr: "outcome"},
+		{name: "status_parent_tag_deferred", src: "kind: Task\nstatus:\n  parentTag: tag-1\n", wantErr: "parentTag"},
+		{name: "status_init_start_time_deferred", src: "kind: Task\nstatus:\n  initStartTime: 2026-09-19T12:00:00Z\n", wantErr: "initStartTime"},
+		{name: "status_current_start_time_deferred", src: "kind: Task\nstatus:\n  currentStartTime: 2026-09-19T12:00:00Z\n", wantErr: "currentStartTime"},
+		{name: "status_end_time_deferred", src: "kind: Task\nstatus:\n  endTime: 2026-09-19T12:00:00Z\n", wantErr: "endTime"},
+		{name: "status_working_duration_deferred", src: "kind: Task\nstatus:\n  workingDuration: 30s\n", wantErr: "workingDuration"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var task v1alpha1.Task
+			err := yaml.Unmarshal([]byte(tc.src), &task)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("yaml.Unmarshal() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -189,28 +245,54 @@ metadata:
   name: full-ws
   atespace: default
 spec:
-  git:
-    - name: origin
-      repo: "https://github.com/chalk/chalk.git"
-      branch: "main"
-      dir: chalk
-      depth: 1
   mcp:
     registries:
       - provider: google
         query: "mcp.tags:build"
-  skills:
-    registries:
-      - provider: google
-        query: "skills.tags:golang"
-    path: "/.agents/skills"
+    servers:
+      - name: github-mcp
+        endpoint: "https://api.githubcopilot.com/mcp"
+  profile:
+    image: "us-docker.pkg.dev/proj/img@sha256:deadbeef"
+    resources:
+      limits:
+        cpu: "4"
+        memory: "8Gi"
+    ateTemplate:
+      name: base-tmpl
+      atespace: shared
+  setup:
+    git:
+      - name: origin
+        repo: "https://github.com/chalk/chalk.git"
+        dir: chalk
+        depth: 1
+        ref: "main"
+    files:
+      - path: AGENTS.md
+        content: "# Rules\n"
+    skills:
+      registries:
+        - provider: google
+          query: "skills.tags:golang"
+      path: "/.agents/skills"
+    commands:
+      - "go mod download"
+    gateway:
+      name: setup-egress
+status:
+  phase: Ready
 `
 	var ws v1alpha1.Workspace
 	if err := yaml.Unmarshal([]byte(wsYAML), &ws); err != nil {
 		t.Fatalf("unmarshaling workspace: %v", err)
 	}
-	if ws.Spec.Git[0].Depth != 1 || ws.Spec.Skills.Path != "/.agents/skills" {
-		t.Fatalf("unexpected workspace: %+v", ws.Spec)
+	setup := ws.GetSpec().GetSetup()
+	if setup.GetGit()[0].GetDepth() != 1 || setup.GetGit()[0].GetRef() != "main" || setup.GetSkills().GetPath() != "/.agents/skills" {
+		t.Fatalf("unexpected workspace setup: %+v", setup)
+	}
+	if got := ws.GetStatus().GetPhase(); got != "Ready" {
+		t.Fatalf("status.phase = %q, want Ready", got)
 	}
 
 	out, err := yaml.Marshal(&ws)
@@ -223,6 +305,31 @@ spec:
 	}
 	if !proto.Equal(&ws, &again) {
 		t.Errorf("workspace round trip changed:\n%s", out)
+	}
+}
+
+func TestWorkspace_RejectsRemovedLegacyFields(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		wantErr string
+	}{
+		{name: "top_level_git", src: "kind: Workspace\nspec:\n  git:\n    - repo: https://example.com/r.git\n", wantErr: "git"},
+		{name: "top_level_files", src: "kind: Workspace\nspec:\n  files:\n    - path: a.txt\n", wantErr: "files"},
+		{name: "top_level_skills", src: "kind: Workspace\nspec:\n  skills:\n    path: /.ax/skills\n", wantErr: "skills"},
+		{name: "git_branch_instead_of_ref", src: "kind: Workspace\nspec:\n  setup:\n    git:\n      - repo: https://example.com/r.git\n        branch: main\n", wantErr: "branch"},
+		{name: "resources_requests", src: "kind: Workspace\nspec:\n  profile:\n    resources:\n      requests:\n        cpu: 500m\n", wantErr: "requests"},
+		{name: "profile_snapshot_fidelity", src: "kind: Workspace\nspec:\n  profile:\n    snapshotFidelity: ROOTFS\n", wantErr: "snapshotFidelity"},
+		{name: "profile_worker_selector", src: "kind: Workspace\nspec:\n  profile:\n    workerSelector:\n      pool: gpu\n", wantErr: "workerSelector"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var ws v1alpha1.Workspace
+			err := yaml.Unmarshal([]byte(tc.src), &ws)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("yaml.Unmarshal() error = %v, want containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -338,147 +445,10 @@ func TestTaskSpec_WorkspacePath(t *testing.T) {
 	}
 }
 
-func TestValidateName(t *testing.T) {
-	valid := []string{
-		"a",
-		"0",
-		"task123",
-		"my-task",
-		"a-b-c",
-		"123-abc",
-		strings.Repeat("a", 63),
-	}
-	for _, name := range valid {
-		if err := v1alpha1.ValidateName(name); err != nil {
-			t.Errorf("ValidateName(%q) = %v, want nil", name, err)
-		}
-	}
-
-	invalid := []string{
-		"",
-		"Task-With-Caps",
-		"my_task",
-		"my.task",
-		"-leading-dash",
-		"trailing-dash-",
-		"with space",
-		"tab\tchar",
-		"ünïcödé",
-		"slash/name",
-		strings.Repeat("a", 64),
-	}
-	for _, name := range invalid {
-		if err := v1alpha1.ValidateName(name); err == nil {
-			t.Errorf("ValidateName(%q) = nil, want error", name)
-		}
-	}
-}
-
-func TestValidateObjectMeta(t *testing.T) {
-	tests := []struct {
-		name    string
-		meta    *v1alpha1.ObjectMeta
-		wantErr string
-	}{
-		{name: "nil metadata", wantErr: "metadata.name"},
-		{name: "missing name", meta: &v1alpha1.ObjectMeta{Atespace: "default"}, wantErr: `metadata.name: invalid value ""`},
-		{name: "name only", meta: &v1alpha1.ObjectMeta{Name: "task123"}},
-		{name: "name and atespace", meta: &v1alpha1.ObjectMeta{Name: "task123", Atespace: "team-a"}},
-		{name: "uppercase name", meta: &v1alpha1.ObjectMeta{Name: "Task-With-Caps"}, wantErr: `metadata.name: invalid value "Task-With-Caps"`},
-		{name: "underscore in name", meta: &v1alpha1.ObjectMeta{Name: "my_task"}, wantErr: "metadata.name"},
-		{name: "name too long", meta: &v1alpha1.ObjectMeta{Name: strings.Repeat("x", 64)}, wantErr: "metadata.name"},
-		{name: "uppercase atespace", meta: &v1alpha1.ObjectMeta{Name: "task123", Atespace: "Default"}, wantErr: `metadata.atespace: invalid value "Default"`},
-		{name: "dotted atespace", meta: &v1alpha1.ObjectMeta{Name: "task123", Atespace: "team.a"}, wantErr: "metadata.atespace"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := v1alpha1.ValidateObjectMeta(tt.meta)
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
-			}
-		})
-	}
-
-	// Every kind is validated the same way.
-	if err := v1alpha1.ValidateTask(&v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: "Bad"}}); err == nil {
-		t.Error("ValidateTask accepted an invalid name")
-	}
-	if err := v1alpha1.ValidateWorkspace(&v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "Bad"}}); err == nil {
-		t.Error("ValidateWorkspace accepted an invalid name")
-	}
-	if err := v1alpha1.ValidateModel(&v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: "Bad"}}); err == nil {
-		t.Error("ValidateModel accepted an invalid name")
-	}
-}
-
-func TestValidateTask(t *testing.T) {
-	tests := []struct {
-		name    string
-		spec    *v1alpha1.TaskSpec
-		wantErr string
-	}{
-		{name: "nil spec"},
-		{name: "no workspace", spec: &v1alpha1.TaskSpec{}},
-		{name: "default path", spec: &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "a"}}},
-		{name: "explicit path", spec: &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "a", Path: "/x"}}},
-		{
-			name:    "nameless binding",
-			spec:    &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Path: "/w"}},
-			wantErr: "spec.workspace: name is required",
-		},
-		{
-			name:    "relative path",
-			spec:    &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "a", Path: "rel"}},
-			wantErr: "spec.workspace: path \"rel\" must be absolute",
-		},
-		{
-			name: "config",
-			spec: &v1alpha1.TaskSpec{Config: mustStruct(t, map[string]any{"suite": "swe", "shard": map[string]any{"index": 7}})},
-		},
-		{
-			name:    "oversized config",
-			spec:    &v1alpha1.TaskSpec{Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", v1alpha1.MaxTaskConfigSize)})},
-			wantErr: "spec.config:",
-		},
-		{
-			name: "config near the limit",
-			spec: &v1alpha1.TaskSpec{Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", v1alpha1.MaxTaskConfigSize-100)})},
-		},
-		{
-			// Each value fits on its own, but together they do not fit in one
-			// Substrate environment variable.
-			name: "oversized task",
-			spec: &v1alpha1.TaskSpec{
-				Config: mustStruct(t, map[string]any{"blob": strings.Repeat("x", v1alpha1.MaxTaskConfigSize-100)}),
-				Env:    []*v1alpha1.EnvVar{{Name: "BIG", Value: strings.Repeat("y", 16<<10)}},
-			},
-			wantErr: "task: encoded launch configuration",
-		},
-		{
-			name:    "oversized command",
-			spec:    &v1alpha1.TaskSpec{Command: []string{"sh", "-c", strings.Repeat("z", v1alpha1.MaxEnvValueSize)}},
-			wantErr: "task: encoded launch configuration",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := v1alpha1.ValidateTask(&v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: "task"}, Spec: tt.spec})
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
-				t.Fatalf("error = %v, want containing %q", err, tt.wantErr)
-			}
-		})
+func TestTask_ResourcesRequestsRejected_YAML(t *testing.T) {
+	var task v1alpha1.Task
+	if err := yaml.Unmarshal([]byte("apiVersion: ax.io/v1alpha1\nkind: Task\nmetadata:\n  name: t\nspec:\n  profile:\n    resources:\n      requests:\n        cpu: 500m\n"), &task); err == nil {
+		t.Fatal("expected unknown field error for removed spec.profile.resources.requests")
 	}
 }
 
@@ -488,8 +458,9 @@ kind: Task
 metadata:
   name: swe-bench-shard-07
 spec:
-  image: us-docker.pkg.dev/acme/evals/harness:2026.10
-  command: ["python3", "-m", "harness.run"]
+  profile:
+    image: us-docker.pkg.dev/acme/evals/harness:2026.10
+  commands: ["python3", "-m", "harness.run"]
   config:
     suite: swe_bench_verified
     shard: { index: 7, total: 32 }
@@ -622,36 +593,6 @@ spec:
 	}
 }
 
-func TestTask_Destinations_YAML(t *testing.T) {
-	for _, tc := range []struct {
-		yaml    string
-		wantSet bool
-	}{
-		{"spec: {image: alpine}\n", false},
-		{"spec: {image: alpine, destinations: {}}\n", true},
-		{"spec: {image: alpine, destinations: {deny: [github]}}\n", true},
-	} {
-		var task v1alpha1.Task
-		if err := yaml.Unmarshal([]byte(tc.yaml), &task); err != nil {
-			t.Fatalf("%q: %v", tc.yaml, err)
-		}
-		out, err := yaml.Marshal(&task)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var back v1alpha1.Task
-		if err := yaml.Unmarshal(out, &back); err != nil {
-			t.Fatalf("round trip: %v", err)
-		}
-		if got := back.GetSpec().GetDestinations() != nil; got != tc.wantSet {
-			t.Errorf("%q: destinations set after a round trip = %v, want %v:\n%s", tc.yaml, got, tc.wantSet, out)
-		}
-		if !proto.Equal(&task, &back) {
-			t.Errorf("%q: round trip changed the task:\n%s", tc.yaml, out)
-		}
-	}
-}
-
 func TestWorkspace_Files_YAML(t *testing.T) {
 	wsYAML := `
 apiVersion: ax.io/v1alpha1
@@ -659,24 +600,26 @@ kind: Workspace
 metadata:
   name: files-demo
 spec:
-  files:
-    - path: AGENTS.md
-      content: "# Agent Guidelines\nFollow best practices."
-    - path: README.md
-      content: "# Demo Workspace\nWelcome!"
+  setup:
+    files:
+      - path: AGENTS.md
+        content: "# Agent Guidelines\nFollow best practices."
+      - path: README.md
+        content: "# Demo Workspace\nWelcome!"
 `
 	var ws v1alpha1.Workspace
 	if err := yaml.Unmarshal([]byte(wsYAML), &ws); err != nil {
 		t.Fatalf("unmarshaling workspace: %v", err)
 	}
-	if len(ws.GetSpec().GetFiles()) != 2 {
-		t.Fatalf("expected 2 files, got %d", len(ws.GetSpec().GetFiles()))
+	files := ws.GetSpec().GetSetup().GetFiles()
+	if len(files) != 2 {
+		t.Fatalf("expected 2 files, got %d", len(files))
 	}
-	if ws.GetSpec().GetFiles()[0].GetPath() != "AGENTS.md" || ws.GetSpec().GetFiles()[0].GetContent() != "# Agent Guidelines\nFollow best practices." {
-		t.Errorf("unexpected file 0: %+v", ws.GetSpec().GetFiles()[0])
+	if files[0].GetPath() != "AGENTS.md" || files[0].GetContent() != "# Agent Guidelines\nFollow best practices." {
+		t.Errorf("unexpected file 0: %+v", files[0])
 	}
-	if ws.GetSpec().GetFiles()[1].GetPath() != "README.md" {
-		t.Errorf("unexpected file 1: %+v", ws.GetSpec().GetFiles()[1])
+	if files[1].GetPath() != "README.md" {
+		t.Errorf("unexpected file 1: %+v", files[1])
 	}
 
 	out, err := yaml.Marshal(&ws)
@@ -693,22 +636,8 @@ spec:
 	}
 }
 
-func TestValidateWorkspace_Files(t *testing.T) {
-	ws := &v1alpha1.Workspace{
-		Metadata: &v1alpha1.ObjectMeta{Name: "valid-ws"},
-		Spec: &v1alpha1.WorkspaceSpec{
-			Files: []*v1alpha1.File{
-				{Path: "", Content: "missing path"},
-			},
-		},
-	}
-	if err := v1alpha1.ValidateWorkspace(ws); err == nil || !strings.Contains(err.Error(), "spec.files[0]: path is required") {
-		t.Errorf("expected path is required error, got %v", err)
-	}
-}
-
 func TestUnmarshalYAMLLenient_IgnoresUnknownFields(t *testing.T) {
-	doc := "metadata:\n  name: t\n  atespace: default\nspec:\n  image: img\n  fieldFromTheFuture: 1\n"
+	doc := "metadata:\n  name: t\n  atespace: default\nspec:\n  profile:\n    image: img\n  fieldFromTheFuture: 1\n"
 	var node yaml.Node
 	if err := yaml.Unmarshal([]byte(doc), &node); err != nil {
 		t.Fatal(err)
@@ -723,8 +652,8 @@ func TestUnmarshalYAMLLenient_IgnoresUnknownFields(t *testing.T) {
 	if err := v1alpha1.UnmarshalYAMLLenient(&node, &lenient); err != nil {
 		t.Fatalf("lenient decoding failed: %v", err)
 	}
-	if lenient.GetSpec().GetImage() != "img" {
-		t.Errorf("image = %q, want img", lenient.GetSpec().GetImage())
+	if lenient.GetSpec().GetProfile().GetImage() != "img" {
+		t.Errorf("profile.image = %q, want img", lenient.GetSpec().GetProfile().GetImage())
 	}
 }
 
@@ -740,5 +669,72 @@ func TestUnmarshalYAMLLenient_NormalizesWorkspace(t *testing.T) {
 	}
 	if got := ws.GetSpec().GetMcp().GetServers(); len(got) != 1 || got[0].GetName() != "srv" {
 		t.Errorf("mcp servers = %v, want one named srv", got)
+	}
+}
+
+func TestGateway_RoundTrip(t *testing.T) {
+	gwYAML := `
+apiVersion: ax.io/v1alpha1
+kind: Gateway
+metadata:
+  name: review-bot-gw
+  atespace: default
+spec:
+  egress:
+    - https:
+        hostnames: ["api.anthropic.com"]
+        effects:
+          replaceHeaders:
+            - header: x-api-key
+              credentialUri: "ate-secret://k8s.io/default/default/anthropic-creds/api-key"
+    - https:
+        hostnames: ["api.github.com"]
+        effects:
+          replaceHeaders:
+            - header: Authorization
+              prefix: "Bearer "
+              actorJwt:
+                audiences: ["https://api.github.com"]
+                expirationSeconds: 300
+    - http:
+        hostnames: ["mirror.example.com"]
+        ports:
+          numbers: [80, 8080]
+    - tlsPassthrough:
+        hostnames: ["db.example.com"]
+        ports:
+          all: {}
+`
+	var gw v1alpha1.Gateway
+	if err := yaml.Unmarshal([]byte(gwYAML), &gw); err != nil {
+		t.Fatalf("unmarshaling gateway: %v", err)
+	}
+	egress := gw.GetSpec().GetEgress()
+	if len(egress) != 4 {
+		t.Fatalf("expected 4 egress rules, got %d", len(egress))
+	}
+	if got := egress[0].GetHttps().GetEffects().GetReplaceHeaders(); len(got) != 1 || got[0].GetHeader() != "x-api-key" || got[0].GetCredentialUri() != "ate-secret://k8s.io/default/default/anthropic-creds/api-key" {
+		t.Errorf("unexpected rule 0: %+v", egress[0])
+	}
+	if got := egress[1].GetHttps().GetEffects().GetReplaceHeaders(); len(got) != 1 || got[0].GetPrefix() != "Bearer " || got[0].GetActorJwt().GetExpirationSeconds() != 300 {
+		t.Errorf("unexpected rule 1: %+v", egress[1])
+	}
+	if got := egress[2].GetHttp().GetPorts().GetNumbers(); len(got) != 2 || got[1] != 8080 {
+		t.Errorf("unexpected rule 2: %+v", egress[2])
+	}
+	if egress[3].GetTlsPassthrough().GetPorts().GetAll() == nil {
+		t.Errorf("unexpected rule 3: %+v", egress[3])
+	}
+
+	out, err := yaml.Marshal(&gw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var again v1alpha1.Gateway
+	if err := yaml.Unmarshal(out, &again); err != nil {
+		t.Fatal(err)
+	}
+	if !proto.Equal(&gw, &again) {
+		t.Errorf("gateway round trip changed:\n%s", out)
 	}
 }

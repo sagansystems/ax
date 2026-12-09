@@ -19,6 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,7 +46,7 @@ func TestApplyAtespace(t *testing.T) {
 	if output, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
 		t.Fatalf("building CLI: %v\n%s", err, output)
 	}
-	for _, kind := range []string{"Task", "Workspace", "Model"} {
+	for _, kind := range []string{"Task", "Workspace", "Gateway", "Model"} {
 		for _, tc := range []struct {
 			name             string
 			manifestAtespace string
@@ -65,7 +67,7 @@ func TestApplyAtespace(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				srv := server.NewServer(s, newTestReconciler(substratetest.NewServer(t))).GRPCServer()
+				srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
 				t.Cleanup(srv.Stop)
 				go func() { _ = srv.Serve(listener) }()
 
@@ -74,7 +76,11 @@ func TestApplyAtespace(t *testing.T) {
 				if tc.manifestAtespace != "" {
 					manifest += fmt.Sprintf("  atespace: %q\n", tc.manifestAtespace)
 				}
-				manifest += "spec: {}\n"
+				if kind == "Task" {
+					manifest += "spec:\n  profile:\n    image: alpine\n"
+				} else {
+					manifest += "spec: {}\n"
+				}
 				if err := os.WriteFile(path, []byte(manifest), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -117,6 +123,9 @@ func TestApplyAtespace(t *testing.T) {
 						meta, getErr = resource.GetMetadata(), err
 					case "Workspace":
 						resource, err := s.GetWorkspace(ctx, atespace, "example")
+						meta, getErr = resource.GetMetadata(), err
+					case "Gateway":
+						resource, err := s.GetGateway(ctx, atespace, "example")
 						meta, getErr = resource.GetMetadata(), err
 					case "Model":
 						resource, err := s.GetModel(ctx, atespace, "example")
@@ -162,7 +171,7 @@ func TestRunApplyEmptyDocuments(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			srv := server.NewServer(s, newTestReconciler(substratetest.NewServer(t))).GRPCServer()
+			srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
 			t.Cleanup(srv.Stop)
 			go func() { _ = srv.Serve(listener) }()
 
@@ -208,6 +217,149 @@ func TestRunApplyEmptyDocuments(t *testing.T) {
 	}
 }
 
+func TestRunApplyURL(t *testing.T) {
+	const first = "apiVersion: ax.io/v1alpha1\nkind: Workspace\nmetadata:\n  name: first\nspec: {}\n"
+	second := strings.Replace(first, "name: first", "name: second", 1)
+
+	if manifestHTTPClient.Timeout <= 0 {
+		t.Fatalf("expected positive manifestHTTPClient.Timeout, got %v", manifestHTTPClient.Timeout)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ok.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(first + "---\n" + second))
+	})
+	mux.HandleFunc("/nocontent.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/missing.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	})
+	mux.HandleFunc("/error.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/exact-limit.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(first + "# " + strings.Repeat("a", maxManifestBytes-len(first)-2)))
+	})
+	mux.HandleFunc("/oversized.yaml", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(first + "# " + strings.Repeat("a", maxManifestBytes)))
+	})
+	mux.HandleFunc("/slow.yaml", func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/loop.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/loop.yaml", http.StatusFound)
+	})
+	mux.HandleFunc("/downgrade-file.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "file:///etc/passwd", http.StatusFound)
+	})
+	var httpSrv, tlsSrv *httptest.Server
+	mux.HandleFunc("/downgrade.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, httpSrv.URL+"/ok.yaml", http.StatusFound)
+	})
+	mux.HandleFunc("/upgrade.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, tlsSrv.URL+"/ok.yaml", http.StatusFound)
+	})
+	mux.HandleFunc("/upgrade-then-downgrade.yaml", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, tlsSrv.URL+"/downgrade.yaml", http.StatusFound)
+	})
+	httpSrv = httptest.NewServer(mux)
+	t.Cleanup(httpSrv.Close)
+	tlsSrv = httptest.NewTLSServer(mux)
+	t.Cleanup(tlsSrv.Close)
+	// Inherit the production client's Timeout and CheckRedirect so tests exercise them directly.
+	tlsClient := *manifestHTTPClient
+	tlsClient.Transport = tlsSrv.Client().Transport
+	shortTimeoutClient := *manifestHTTPClient
+	shortTimeoutClient.Timeout = 50 * time.Millisecond
+
+	for _, tc := range []struct {
+		name      string
+		flag      string
+		url       string
+		client    *http.Client
+		wantNames []string
+		wantErr   string
+		forbidErr string
+	}{
+		{name: "http multi-doc", flag: "-f", url: httpSrv.URL + "/ok.yaml", wantNames: []string{"first", "second"}},
+		{name: "uppercase scheme", flag: "-f", url: strings.Replace(httpSrv.URL, "http://", "HTTP://", 1) + "/ok.yaml", wantNames: []string{"first", "second"}},
+		{name: "long file flag", flag: "--file", url: httpSrv.URL + "/ok.yaml", wantNames: []string{"first", "second"}},
+		{name: "https", flag: "-f", url: tlsSrv.URL + "/ok.yaml", client: &tlsClient, wantNames: []string{"first", "second"}},
+		{name: "http to https redirect", flag: "-f", url: httpSrv.URL + "/upgrade.yaml", client: &tlsClient, wantNames: []string{"first", "second"}},
+		{name: "http to https to http redirect refused", flag: "-f", url: httpSrv.URL + "/upgrade-then-downgrade.yaml", client: &tlsClient, wantErr: `refusing redirect from https to "http"`},
+		{name: "https to http redirect refused", flag: "-f", url: tlsSrv.URL + "/downgrade.yaml", client: &tlsClient, wantErr: `refusing redirect from https to "http"`},
+		{name: "https to file redirect refused", flag: "-f", url: tlsSrv.URL + "/downgrade-file.yaml", client: &tlsClient, wantErr: `refusing redirect from https to "file"`},
+		{name: "redirect loop", flag: "-f", url: httpSrv.URL + "/loop.yaml", wantErr: "stopped after 10 redirects"},
+		{name: "no content", flag: "-f", url: httpSrv.URL + "/nocontent.yaml", wantErr: "unexpected HTTP status 204"},
+		{name: "not found", flag: "-f", url: httpSrv.URL + "/missing.yaml", wantErr: "unexpected HTTP status 404"},
+		{name: "credentials redacted on error", flag: "-f", url: strings.Replace(httpSrv.URL, "http://", "http://user:s3cret@", 1) + "/missing.yaml", wantErr: "unexpected HTTP status 404", forbidErr: "s3cret"},
+		{name: "server error", flag: "-f", url: httpSrv.URL + "/error.yaml", wantErr: "unexpected HTTP status 500"},
+		{name: "exact size limit", flag: "-f", url: httpSrv.URL + "/exact-limit.yaml", wantNames: []string{"first"}},
+		{name: "exceeds size limit", flag: "-f", url: httpSrv.URL + "/oversized.yaml", wantErr: "manifest exceeds"},
+		{name: "timeout", flag: "-f", url: httpSrv.URL + "/slow.yaml", client: &shortTimeoutClient, wantErr: "Client.Timeout"},
+		{name: "non-http prefix falls back to file", flag: "-f", url: "httpx://example.com/a.yaml", wantErr: "no such file or directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.client != nil {
+				prev := manifestHTTPClient
+				manifestHTTPClient = tc.client
+				t.Cleanup(func() { manifestHTTPClient = prev })
+			}
+			s := memory.NewStore()
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+			t.Cleanup(srv.Stop)
+			go func() { _ = srv.Serve(listener) }()
+
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout := os.Stdout
+			os.Stdout = output
+			t.Cleanup(func() {
+				os.Stdout = stdout
+				_ = output.Close()
+			})
+
+			runErr := runApply(listener.Addr().String(), nil, []string{tc.flag, tc.url})
+			if tc.wantErr == "" {
+				if runErr != nil {
+					t.Fatal(runErr)
+				}
+			} else if runErr == nil || !strings.Contains(runErr.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, runErr)
+			}
+			if tc.forbidErr != "" && runErr != nil && strings.Contains(runErr.Error(), tc.forbidErr) {
+				t.Fatalf("expected error not to contain %q, got %v", tc.forbidErr, runErr)
+			}
+			var wantOutput strings.Builder
+			for _, name := range tc.wantNames {
+				if _, err := s.GetWorkspace(context.Background(), "default", name); err != nil {
+					t.Fatalf("expected workspace %q to be created: %v", name, err)
+				}
+				wantOutput.WriteString("workspace.ax.io/" + name + " created\n")
+			}
+			if len(tc.wantNames) == 0 {
+				if _, err := s.GetWorkspace(context.Background(), "default", "first"); !errors.Is(err, store.ErrNotFound) {
+					t.Fatalf("expected no workspace created on fetch failure, got %v", err)
+				}
+			}
+			data, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != wantOutput.String() {
+				t.Fatalf("expected output %q, got %q", wantOutput.String(), data)
+			}
+		})
+	}
+}
+
 func TestRunGetResourceAliases(t *testing.T) {
 	const atespace = "test-space"
 	s := memory.NewStore()
@@ -219,6 +371,9 @@ func TestRunGetResourceAliases(t *testing.T) {
 		if err := s.SaveWorkspace(context.Background(), &v1alpha1.Workspace{Metadata: meta}); err != nil {
 			t.Fatal(err)
 		}
+		if err := s.SaveGateway(context.Background(), &v1alpha1.Gateway{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
 		if err := s.SaveModel(context.Background(), &v1alpha1.Model{Metadata: meta}); err != nil {
 			t.Fatal(err)
 		}
@@ -228,11 +383,11 @@ func TestRunGetResourceAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := server.NewServer(s, newTestReconciler(substratetest.NewServer(t))).GRPCServer()
+	srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
 	t.Cleanup(srv.Stop)
 	go func() { _ = srv.Serve(listener) }()
 
-	for _, resource := range []string{"task", "workspace", "model"} {
+	for _, resource := range []string{"task", "workspace", "gateway", "model"} {
 		for _, alias := range []string{resource, resource + "s"} {
 			for _, tc := range []struct {
 				name         string
@@ -312,9 +467,67 @@ func TestRunGetResourceAliases(t *testing.T) {
 	}
 }
 
-// newTestReconciler returns a TaskReconciler that runs tasks on sub.
-func newTestReconciler(sub *substratetest.Server) *controller.TaskReconciler {
-	return controller.NewTaskReconciler(sub.Client(), "test-template", v1alpha1.DefaultSystemNamespace, "")
+// TestRunGetListsEveryPage checks that `ax get <kind>` follows the next page
+// token instead of stopping after the first page.
+func TestRunGetListsEveryPage(t *testing.T) {
+	// One resource more than a page of the default size.
+	const atespace, count = "test-space", 51
+	s := memory.NewStore()
+	for i := range count {
+		meta := &v1alpha1.ObjectMeta{Name: fmt.Sprintf("r%02d", i), Atespace: atespace}
+		if err := s.SaveTask(context.Background(), &v1alpha1.Task{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveWorkspace(context.Background(), &v1alpha1.Workspace{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveGateway(context.Background(), &v1alpha1.Gateway{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SaveModel(context.Background(), &v1alpha1.Model{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.NewServer(s, newTestTaskManager(substratetest.NewServer(t))).GRPCServer()
+	t.Cleanup(srv.Stop)
+	go func() { _ = srv.Serve(listener) }()
+
+	for _, resource := range []string{"tasks", "workspaces", "gateways", "models"} {
+		t.Run(resource, func(t *testing.T) {
+			// runGet writes to os.Stdout, so these subtests must remain sequential.
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			stdout := os.Stdout
+			os.Stdout = output
+			t.Cleanup(func() {
+				os.Stdout = stdout
+				_ = output.Close()
+			})
+
+			if err := runGet(listener.Addr().String(), atespace, []string{resource}); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rows := strings.Split(strings.TrimSpace(string(data)), "\n"); len(rows) != count+1 {
+				t.Fatalf("expected header and %d resources, got %d rows", count, len(rows))
+			}
+		})
+	}
+}
+
+// newTestTaskManager returns a TaskManager that runs tasks on sub.
+func newTestTaskManager(sub *substratetest.Server) *controller.TaskManager {
+	return controller.NewTaskManager(sub.Client())
 }
 
 func TestRunDeleteTask(t *testing.T) {
@@ -334,7 +547,7 @@ func TestRunDeleteTask(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 		close(deleted)
 	})
-	srv := server.NewServer(s, newTestReconciler(sub)).GRPCServer()
+	srv := server.NewServer(s, newTestTaskManager(sub)).GRPCServer()
 	t.Cleanup(srv.Stop)
 	go func() { _ = srv.Serve(listener) }()
 
@@ -438,6 +651,16 @@ func TestParseGlobalArgs(t *testing.T) {
 				atespaceExplicit: true,
 				namespace:        "ax-system",
 			},
+		},
+		{
+			name: "trace flag",
+			args: []string{"--trace", "get", "tasks"},
+			want: globalArgs{cmd: "get", args: []string{"tasks"}, atespace: "default", namespace: "ax-system", trace: true},
+		},
+		{
+			name: "trace after -- belongs to the remote command",
+			args: []string{"ssh", "task123", "--", "app", "--trace"},
+			want: globalArgs{cmd: "ssh", args: []string{"task123", "--", "app", "--trace"}, atespace: "default", namespace: "ax-system"},
 		},
 	}
 	for _, tt := range tests {
@@ -545,6 +768,53 @@ func TestParseGlobalArgsNamespacePrecedence(t *testing.T) {
 			t.Setenv("AX_SYSTEM_NAMESPACE", tt.env)
 			if got := parseGlobalArgs(tt.args).namespace; got != tt.want {
 				t.Errorf("parseGlobalArgs(%q).namespace with env=%q = %q, want %q", tt.args, tt.env, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRunDescribeShowsLiveActorUID(t *testing.T) {
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))
+	if _, err := srv.CreateTask(t.Context(), &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "identity"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcServer := srv.GRPCServer()
+	t.Cleanup(grpcServer.Stop)
+	go func() { _ = grpcServer.Serve(listener) }()
+	for _, uid := range []string{"uid-original", "uid-recreated", ""} {
+		t.Run("uid="+uid, func(t *testing.T) {
+			actor, _ := sub.Actor("default", "identity")
+			actor.Metadata.Uid = uid
+			sub.SetActor(actor)
+			output, err := os.CreateTemp(t.TempDir(), "stdout")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = output.Close() })
+			stdout := os.Stdout
+			os.Stdout = output
+			defer func() { os.Stdout = stdout }()
+			if err := runDescribe(listener.Addr().String(), "default", []string{"task", "identity"}); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := uid
+			if want == "" {
+				want = "<none>"
+			}
+			if !strings.Contains(string(data), "Actor UID:    "+want+"\n") {
+				t.Errorf("describe output has no Actor UID %q:\n%s", want, data)
 			}
 		})
 	}

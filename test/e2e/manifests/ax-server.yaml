@@ -4,30 +4,21 @@ metadata:
   name: ax-server
   namespace: ${AX_SYSTEM_NAMESPACE}
 ---
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
+# OpenTelemetry settings for ax-server, read with envFrom. Point ax-server at a
+# collector here; see docs/observability.md. On a cluster that runs Agent
+# Substrate, the endpoint can be the one in ate-system's ate-otel-config.
+# Editing this ConfigMap does not restart ax-server; follow a change with
+# `kubectl -n ${AX_SYSTEM_NAMESPACE} rollout restart deployment/ax-server`.
+apiVersion: v1
+kind: ConfigMap
 metadata:
-  name: ax-server
-rules:
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: ax-server
-subjects:
-  - kind: ServiceAccount
-    name: ax-server
-    namespace: ${AX_SYSTEM_NAMESPACE}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: ax-server
+  name: ax-otel-config
+  namespace: ${AX_SYSTEM_NAMESPACE}
+data:
+  # The collector Substrate's kind overlay deploys (hack/setup-e2e-kind.sh
+  # installs Substrate with --kind). console keeps events in kubectl logs too.
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://opentelemetry-collector.otel-system.svc:4317
+  OTEL_LOGS_EXPORTER: otlp,console
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -59,22 +50,39 @@ spec:
             - "--substrate-authority=api.ate-system.svc"
             - "--substrate-token-file=/var/run/secrets/ateapi/token"
             - "--substrate-ca-file=/run/servicedns-ca/trust-bundle.pem"
-            - "--template=default-template"
-            - "--template-atespace=${AX_SYSTEM_NAMESPACE}"
-            - "--egress-policy-resync-interval=5s"
+            - "--router-url=https://atenet-router.ate-system.svc.cluster.local:443"
+          envFrom:
+            - configMapRef:
+                name: ax-otel-config
           env:
+            # The resource attributes come from the downward API. Kubernetes
+            # expands $(VAR) only for a variable listed earlier.
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            - name: OTEL_RESOURCE_ATTRIBUTES
+              value: "k8s.namespace.name=$(POD_NAMESPACE),k8s.pod.name=$(POD_NAME),k8s.pod.uid=$(POD_UID),service.instance.id=$(POD_UID)"
             - name: PGPASSWORD
               valueFrom:
                 secretKeyRef:
                   name: ax-postgres
                   key: password
-            - name: ATENET_ROUTER_ADDR
-              value: "https://atenet-router.ate-system.svc.cluster.local:443"
-            - name: AX_DEFAULT_TASK_IMAGE
-              value: "${AX_DEFAULT_TASK_IMAGE}"
+            - name: AX_RUNNER_VOLUME_IMAGE
+              value: "${AX_RUNNER_VOLUME_IMAGE}"
           ports:
             - containerPort: 8080
               name: http
+            - containerPort: 9090
+              name: metrics
           resources:
             requests:
               cpu: 100m
@@ -84,7 +92,7 @@ spec:
               memory: 1Gi
           readinessProbe:
             httpGet:
-              path: /readyz
+              path: /healthz
               port: 8080
             initialDelaySeconds: 2
             periodSeconds: 5
@@ -145,5 +153,34 @@ spec:
     - port: 8080
       targetPort: 8080
       name: http
+    - port: 9090
+      targetPort: 9090
+      name: metrics
   selector:
     app.kubernetes.io/name: ax-server
+---
+# ax-server does not authenticate its callers yet, so code running in a task
+# must not reach it: that rules out the worker pods, which run the sandboxes,
+# and the egress gateway, which connects on their behalf. Other pods may
+# connect, and kubectl port-forward is not affected.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ax-server
+  namespace: ${AX_SYSTEM_NAMESPACE}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: ax-server
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - key: ate.dev/worker-pool
+                operator: DoesNotExist
+              - key: app
+                operator: NotIn
+                values: ["atenet-egress"]

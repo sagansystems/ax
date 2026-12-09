@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -31,29 +32,29 @@ import (
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store/postgres"
 	"github.com/google/ax/internal/substrate"
-	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/google/ax/internal/telemetry"
+	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/jackc/pgx/v5/pgconn"
+	"google.golang.org/grpc"
 )
 
 func main() {
 	var (
-		listenAddr              string
-		storeURL                string
-		substrateEndpoint       string
-		substrateAuthority      string
-		substrateTokenFile      string
-		substrateCAFile         string
-		substrateInsecureTLS    bool
-		substratePlaintext      bool
-		defaultTemplate         string
-		defaultTemplateAtespace string
-		defaultTaskImage        string
-		maxConnAge              time.Duration
-		maxConnAgeGrace         time.Duration
-		egressResyncInterval    time.Duration
+		listenAddr           string
+		metricsAddr          string
+		storeURL             string
+		substrateEndpoint    string
+		substrateAuthority   string
+		substrateTokenFile   string
+		substrateCAFile      string
+		substrateInsecureTLS bool
+		substratePlaintext   bool
+		routerURL            string
+		runnerVolumeImage    string
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
+	flag.StringVar(&metricsAddr, "metrics-addr", ":9090", "Listen address for Prometheus /metrics; empty disables it")
 	flag.StringVar(&storeURL, "store", "postgres://ax@localhost:5432/ax?sslmode=disable", "PostgreSQL connection URL (env: AX_STORE). libpq variables such as PGPASSWORD fill in what it leaves out")
 	flag.StringVar(&substrateEndpoint, "substrate-endpoint", "api.ate-system.svc.cluster.local:443", "Agent Substrate Control API endpoint")
 	flag.StringVar(&substrateAuthority, "substrate-authority", "api.ate-system.svc", "Authority / TLS ServerName for Substrate endpoint")
@@ -61,12 +62,8 @@ func main() {
 	flag.StringVar(&substrateCAFile, "substrate-ca-file", "", "Path to CA PEM file for Substrate TLS")
 	flag.BoolVar(&substrateInsecureTLS, "substrate-insecure-tls", false, "Skip Substrate TLS verification")
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
-	flag.StringVar(&defaultTemplate, "template", "default-template", "Default Substrate ActorTemplate name")
-	flag.StringVar(&defaultTemplateAtespace, "template-atespace", v1alpha1.DefaultSystemNamespace, "Default Substrate ActorTemplate atespace")
-	flag.StringVar(&defaultTaskImage, "default-task-image", v1alpha1.DefaultTaskImage, "Container image for tasks that do not set spec.image (env: AX_DEFAULT_TASK_IMAGE)")
-	flag.DurationVar(&maxConnAge, "max-connection-age", 5*time.Minute, "Ask clients to reconnect after a connection is this old, plus or minus 10%, so they spread across replicas. 0 disables")
-	flag.DurationVar(&maxConnAgeGrace, "max-connection-age-grace", time.Minute, "Close a connection this long after --max-connection-age, even with requests still running. 0 waits for them")
-	flag.DurationVar(&egressResyncInterval, "egress-policy-resync-interval", time.Minute, "How often to apply each atespace's ax-egress-policy ConfigMap to its Running tasks. 0 disables")
+	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
+	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -78,21 +75,41 @@ func main() {
 	if envStore := os.Getenv("AX_STORE"); envStore != "" {
 		storeURL = envStore
 	}
-	if envImage := os.Getenv("AX_DEFAULT_TASK_IMAGE"); envImage != "" {
-		defaultTaskImage = envImage
+	if envImage := os.Getenv("AX_RUNNER_VOLUME_IMAGE"); envImage != "" {
+		runnerVolumeImage = envImage
 	}
 
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	logger := slog.New(telemetry.NewLogHandler(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	slog.SetDefault(logger)
+
+	if err := validateRunnerVolumeImage(runnerVolumeImage); err != nil {
+		slog.Error("invalid runner volume image", "error", err)
+		os.Exit(1)
+	}
+	if err := validateRouterURL(routerURL); err != nil {
+		slog.Error("invalid router URL", "error", err)
+		os.Exit(1)
+	}
+
+	tel, err := telemetry.Init(context.Background(), "ax-server")
+	if err != nil {
+		slog.Error("initializing telemetry", "error", err)
+		os.Exit(1)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := tel.Shutdown(ctx); err != nil {
+			slog.Warn("flushing telemetry", "error", err)
+		}
+	}()
 
 	slog.Info("starting ax-server",
 		"listenAddr", listenAddr,
+		"metricsAddr", metricsAddr,
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
-		"template", defaultTemplate,
-		"defaultTaskImage", defaultTaskImage,
-		"maxConnectionAge", maxConnAge,
-		"maxConnectionAgeGrace", maxConnAgeGrace,
+		"runnerVolumeImage", runnerVolumeImage,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -111,17 +128,27 @@ func main() {
 		CAFile:      substrateCAFile,
 		InsecureTLS: substrateInsecureTLS,
 		Plaintext:   substratePlaintext,
-	})
+	}, grpc.WithStatsHandler(telemetry.ClientStatsHandler()))
 	if err != nil {
 		slog.Error("initializing substrate client", "error", err)
 		os.Exit(1)
 	}
 	defer subClient.Close()
 
-	reconciler := controller.NewTaskReconciler(subClient, defaultTemplate, defaultTemplateAtespace, defaultTaskImage)
-	srv := server.NewServer(backend, reconciler, server.Options{
-		Locker: backend,
-		Ready:  backend.Ping,
+	manager := controller.NewTaskManager(subClient)
+	manager.RunnerVolumeImage = runnerVolumeImage
+	manager.RouterURL = routerURL
+	manager.GatewayStore = backend
+	workspaces := controller.NewWorkspaceManager(subClient, controller.WorkspaceManagerOptions{
+		Locker:      backend,
+		Store:       backend,
+		SetupRunner: controller.NewHTTPSetupRunner(routerURL),
+		RunnerImage: runnerVolumeImage,
+	})
+	manager.WorkspaceManager = workspaces
+	srv := server.NewServer(backend, manager, server.Options{
+		Locker:           backend,
+		WorkspaceManager: workspaces,
 	})
 
 	httpServer := &http.Server{
@@ -131,14 +158,9 @@ func main() {
 	httpServer.Protocols = new(http.Protocols)
 	httpServer.Protocols.SetHTTP1(true)
 	httpServer.Protocols.SetUnencryptedHTTP2(true)
-	server.ConnectionAge{MaxAge: maxConnAge, Grace: maxConnAgeGrace}.Apply(httpServer)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-
-	if egressResyncInterval > 0 {
-		go srv.ResyncEgressPolicies(ctx, egressResyncInterval)
-	}
 
 	go func() {
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -147,12 +169,49 @@ func main() {
 		}
 	}()
 
+	// Metrics get their own listener so the probe and API port stays as it is.
+	var metricsServer *http.Server
+	if metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", tel.MetricsHandler())
+		metricsServer = &http.Server{Addr: metricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := metricsServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				slog.Error("metrics server failed", "error", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	<-ctx.Done()
 	slog.Info("shutting down ax-server")
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	if metricsServer != nil {
+		_ = metricsServer.Shutdown(shutdownCtx)
+	}
+}
+
+// validateRunnerVolumeImage checks that the runner volume image is pinned by
+// digest, which Substrate requires of image volumes, so it cannot be empty.
+// Failing at startup beats failing every task's template creation later.
+func validateRunnerVolumeImage(image string) error {
+	if _, err := name.NewDigest(image); err != nil {
+		return fmt.Errorf("%q must be pinned by digest (name@sha256:...): %w", image, err)
+	}
+	return nil
+}
+
+// validateRouterURL checks that the router URL is an http:// or https:// URL,
+// so it cannot be empty. ax-server reaches every actor through the router, so
+// a URL that cannot work is rejected at startup.
+func validateRouterURL(routerURL string) error {
+	if !strings.HasPrefix(routerURL, "http://") && !strings.HasPrefix(routerURL, "https://") {
+		return fmt.Errorf("%q must be an http:// or https:// URL", routerURL)
+	}
+	return nil
 }
 
 // describeStore summarizes a store connection string for logs. It parses the

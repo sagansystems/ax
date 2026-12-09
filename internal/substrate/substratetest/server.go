@@ -61,6 +61,7 @@ type Server struct {
 	tags             map[string]*ateapipb.Tag           // by atespace/name
 	errs             Errors
 	onDeleteActor    func()
+	onUpdatePolicy   func(atespace, actor string) error
 	deleteActorCalls int
 	deleteTagCalls   int
 }
@@ -109,6 +110,14 @@ func (s *Server) SetOnDeleteActor(fn func()) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.onDeleteActor = fn
+}
+
+// SetOnUpdateEgressPolicy makes UpdateActorEgressPolicy return fn's error for
+// the actor it names, when fn returns one.
+func (s *Server) SetOnUpdateEgressPolicy(fn func(atespace, actor string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onUpdatePolicy = fn
 }
 
 // SetActor stores a copy of actor, replacing any actor of the same name, as
@@ -406,6 +415,32 @@ func (s *Server) CreateActorEgressPolicy(_ context.Context, req *ateapipb.Create
 		return nil, status.Errorf(codes.AlreadyExists, "actor %s already has an egress policy", k)
 	}
 	policy := proto.Clone(req.GetEgressPolicy()).(*ateapipb.EgressPolicy)
+	s.egressPolicies[k] = policy
+	return proto.Clone(policy).(*ateapipb.EgressPolicy), nil
+}
+
+// UpdateActorEgressPolicy replaces an actor's policy when the request's uid
+// and version match the stored policy's, and bumps the version.
+func (s *Server) UpdateActorEgressPolicy(_ context.Context, req *ateapipb.UpdateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ref := req.GetActor()
+	if s.onUpdatePolicy != nil {
+		if err := s.onUpdatePolicy(ref.GetAtespace(), ref.GetName()); err != nil {
+			return nil, err
+		}
+	}
+	k := key(ref.GetAtespace(), ref.GetName())
+	existing, ok := s.egressPolicies[k]
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "actor %s has no egress policy", k)
+	}
+	md := req.GetEgressPolicy().GetMetadata()
+	if md.GetUid() != existing.GetMetadata().GetUid() || md.GetVersion() != existing.GetMetadata().GetVersion() {
+		return nil, status.Errorf(codes.FailedPrecondition, "egress policy of actor %s changed", k)
+	}
+	policy := proto.Clone(req.GetEgressPolicy()).(*ateapipb.EgressPolicy)
+	policy.Metadata.Version = existing.GetMetadata().GetVersion() + 1
 	s.egressPolicies[k] = policy
 	return proto.Clone(policy).(*ateapipb.EgressPolicy), nil
 }

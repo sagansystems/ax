@@ -161,8 +161,8 @@ type GatewaySpec struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Outbound allowlist rules imported directly from Agent Substrate's
 	// ateapi.v1 (http and https with effects.replace_headers, tls_passthrough).
-	// Copied into the bound task actor's EgressPolicy at task creation; later
-	// edits or deletes of the Gateway do not change existing tasks.
+	// Copied into the EgressPolicy of each bound task's actor at task creation,
+	// on every update of the Gateway, and on every resume.
 	//
 	// NOTE: Inbound policy (ingress) is intentionally omitted while upstream
 	// Agent Substrate settles enforcement granularity (per-actor vs.

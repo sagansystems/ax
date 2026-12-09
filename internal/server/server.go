@@ -15,10 +15,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -57,9 +59,17 @@ type Options struct {
 	Ready func(context.Context) error
 	// ReadyTimeout bounds each Ready call. It defaults to 1 second, kubelet's default probe timeout.
 	ReadyTimeout time.Duration
+	// GatewayTaskLockTimeout bounds how long UpdateGateway waits for each bound
+	// task's lock, which a Resume holds while the task's workspace is set up.
+	// A task whose lock it cannot take in time is reported as failed. It
+	// defaults to 10 seconds.
+	GatewayTaskLockTimeout time.Duration
 }
 
-const defaultReadyTimeout = time.Second
+const (
+	defaultReadyTimeout           = time.Second
+	defaultGatewayTaskLockTimeout = 10 * time.Second
+)
 
 // Server provides the gRPC API for AX.
 type Server struct {
@@ -74,6 +84,8 @@ type Server struct {
 	grpcServer   *grpc.Server
 	ready        func(context.Context) error
 	readyTimeout time.Duration
+	// gatewayTaskLockTimeout is Options.GatewayTaskLockTimeout.
+	gatewayTaskLockTimeout time.Duration
 }
 
 // NewServer creates a new AX API server.
@@ -101,6 +113,7 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 	if readyTimeout <= 0 {
 		readyTimeout = defaultReadyTimeout
 	}
+	gatewayTaskLockTimeout := cmp.Or(opt.GatewayTaskLockTimeout, defaultGatewayTaskLockTimeout)
 
 	srv := &Server{
 		store:        s,
@@ -110,6 +123,8 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 		substrate:    taskManager.Client(),
 		ready:        opt.Ready,
 		readyTimeout: readyTimeout,
+
+		gatewayTaskLockTimeout: gatewayTaskLockTimeout,
 	}
 	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
 		return srv.grpcServer.GetServiceInfo()
@@ -319,16 +334,22 @@ func (s *Server) deleteFailedCreate(ctx context.Context, task *v1alpha1.Task) {
 // save fails if either was deleted since CreateTask read it.
 func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway) error {
 	atespace := task.GetMetadata().GetAtespace()
-	unlockWorkspace, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
+	unlockWorkspace, _, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
 	if err != nil {
 		return err
 	}
 	defer unlockWorkspace()
-	unlockGateway, err := lockBound(ctx, s, "gateway", atespace, gateway, s.store.GetGateway)
+	unlockGateway, liveGateway, err := lockBound(ctx, s, "gateway", atespace, gateway, s.store.GetGateway)
 	if err != nil {
 		return err
 	}
 	defer unlockGateway()
+	// An UpdateGateway since CreateTask read the gateway did not see this unsaved task.
+	if gateway != nil && !proto.Equal(liveGateway.GetSpec(), gateway.GetSpec()) {
+		if err := s.substrate.ReplaceActorEgressPolicy(ctx, atespace, task.GetMetadata().GetName(), liveGateway.GetSpec().GetEgress()); err != nil {
+			return substrateError(err, fmt.Sprintf("binding gateway %q", gateway.GetMetadata().GetName()))
+		}
+	}
 	if err := s.saveTask(ctx, task); err != nil {
 		return status.Errorf(codes.Internal, "saving task: %v", err)
 	}
@@ -336,26 +357,26 @@ func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace
 }
 
 // lockBound takes the shared lock of bound, the Workspace or Gateway that a new
-// task binds, and fails if bound is no longer the stored one. A nil bound
-// needs no lock.
-func lockBound[T interface{ GetMetadata() *v1alpha1.ObjectMeta }](ctx context.Context, s *Server, kind, atespace string, bound T, get func(ctx context.Context, atespace, name string) (T, error)) (unlock func(), err error) {
+// task binds, and fails if bound is no longer the stored one. It returns the
+// stored object as it is under the lock. A nil bound needs no lock.
+func lockBound[T interface{ GetMetadata() *v1alpha1.ObjectMeta }](ctx context.Context, s *Server, kind, atespace string, bound T, get func(ctx context.Context, atespace, name string) (T, error)) (unlock func(), live T, err error) {
 	name := bound.GetMetadata().GetName()
 	if name == "" {
-		return func() {}, nil
+		return func() {}, live, nil
 	}
 	unlock, err = s.locker.RLock(ctx, kind, atespace, name)
 	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking %s %s/%s: %v", kind, atespace, name, err)
+		return nil, live, status.Errorf(codes.Aborted, "locking %s %s/%s: %v", kind, atespace, name, err)
 	}
-	live, err := get(ctx, atespace, name)
+	live, err = get(ctx, atespace, name)
 	if err == nil && live.GetMetadata().GetUid() == bound.GetMetadata().GetUid() {
-		return unlock, nil
+		return unlock, live, nil
 	}
 	unlock()
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, status.Errorf(codes.Internal, "getting %s %q: %v", kind, name, err)
+		return nil, live, status.Errorf(codes.Internal, "getting %s %q: %v", kind, name, err)
 	}
-	return nil, status.Errorf(codes.FailedPrecondition, "%s %q in atespace %q was deleted while the task was created", kind, name, atespace)
+	return nil, live, status.Errorf(codes.FailedPrecondition, "%s %q in atespace %q was deleted while the task was created", kind, name, atespace)
 }
 
 func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest) (*emptypb.Empty, error) {
@@ -566,7 +587,7 @@ func (s *Server) findTaskByWorkspace(ctx context.Context, atespace, workspace st
 // findTaskByGateway returns the name of a task in atespace binding gateway,
 // or "" when there is none.
 func (s *Server) findTaskByGateway(ctx context.Context, atespace, gateway string) (string, error) {
-	names, err := s.store.ListTaskNamesByGateway(ctx, atespace, gateway, 1)
+	names, err := s.taskNamesByGateway(ctx, atespace, gateway, 1)
 	if err != nil {
 		return "", status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
@@ -574,6 +595,12 @@ func (s *Server) findTaskByGateway(ctx context.Context, atespace, gateway string
 		return "", nil
 	}
 	return names[0], nil
+}
+
+// taskNamesByGateway returns up to limit names of tasks in atespace binding
+// gateway, or all of them when limit is 0.
+func (s *Server) taskNamesByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error) {
+	return s.store.ListTaskNamesByGateway(ctx, atespace, gateway, limit)
 }
 
 // saveTask stores task without its Substrate-owned status. task is not modified.

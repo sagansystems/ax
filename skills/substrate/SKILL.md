@@ -38,6 +38,7 @@ All Control API traffic goes through this package. It encapsulates:
 - **Helpers** the task and workspace managers rely on — `EnsureAtespace`, `EnsureActorTemplate`,
   `EnsureActorTemplateWithImage`, `BuildActorTemplate`, `EnsureActor`,
   `EnsureActorFromTag`, `GetActorEgressPolicy`, `EnsureActorEgressPolicy`,
+  `ReplaceActorEgressPolicy`,
   `CreateTag`, `GetTag`, `ListTags`, `DeleteTag`, `SuspendActor`,
   `SuspendActorAndWaitForSnapshot`, `ResumeActor`, `RevertActor`, `DeleteActor`,
   `WorkerIP`.
@@ -114,12 +115,20 @@ instead. No mocking library is in `go.mod`.
 - Egress: an actor without an egress policy has no outbound access. For a
   task that binds a Gateway, `bindGateway` (`internal/controller/task.go`)
   asks Substrate whether the actor has a policy. If it has none, `bindGateway`
-  creates its one policy (named `default`) from the Gateway's rules. An actor
-  that has a policy keeps it, so the rules are copied once and never updated;
+  creates its one policy (named `default`) from the Gateway's rules;
   Substrate deletes the policy with the actor. A task without a Gateway gets
   no policy. `bindGateway` runs once, when `CreateTask` has suspended the new
   actor. Substrate validates the rules when they are copied, and `bindGateway`
-  fails when Substrate refuses them. `ResumeTask` treats a deleted Workspace
+  fails when Substrate refuses them. Fork: every `Resume` re-applies the
+  Gateway's current rules (`rebindGateway`), and `UpdateGateway` pushes them
+  to every bound actor whatever its state, because `atenet-router` resumes a
+  suspended actor without AX (`applyGatewayToTasks` in
+  `internal/server/gateway.go`: all task locks awaited at once, at most
+  `Options.GatewayTaskLockTimeout` each, 8 actors updated at a time, previous Gateway restored
+  when Substrate answers `InvalidArgument`). Both go through
+  `ReplaceActorEgressPolicy`, which updates with the policy's uid and version
+  as preconditions and skips an actor whose rules already match. `saveNewTask`
+  re-applies the Gateway if it changed while `CreateTask` provisioned the task. `ResumeTask` treats a deleted Workspace
   as none, and fails before it touches the actor when the store cannot read
   it (`fetchWorkspace` in `internal/server/server.go`). `DeleteWorkspace` and
   `DeleteGateway` refuse while a task binds the object (`findTaskByWorkspace`

@@ -64,7 +64,11 @@ func TestValidateCreateGatewayRequest(t *testing.T) {
 		{name: "passthrough with port numbers", req: passthrough(port443, "db.example.com")},
 		{name: "passthrough with every port", req: passthrough(&ateapipb.Ports{All: &ateapipb.AllPorts{}}, "db.example.com")},
 		{name: "names that resemble denied ones", req: https(nil, "notlocalhost", "1.example.com")},
-		{name: "every host", req: https(nil, "*"), want: hostname("https", 0)},
+		{name: "every host", req: https(nil, "*")},
+		{name: "every host over passthrough", req: passthrough(port443, "*")},
+		{name: "every host over http", req: http(nil, "*")},
+		{name: "every host with a credential", req: https(credential, "api.example.com", "*"), want: hostname("https", 1)},
+		{name: "every host with a credential over http", req: http(credential, "*"), want: hostname("http", 0)},
 		{name: "rule without a kind", req: gateway(&ateapipb.EgressRule{}), want: field.ErrorList{field.Invalid(rule, nil, "")}},
 		{
 			name: "rule with two kinds",
@@ -114,7 +118,6 @@ func TestValidateUpdateGatewayRequest(t *testing.T) {
 				Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
 				Spec:     &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{Https: &ateapipb.HttpsRule{Hostnames: []string{"*"}}}}},
 			}},
-			want: field.ErrorList{field.Invalid(field.NewPath("gateway", "spec", "egress").Index(0).Child("https", "hostnames").Index(0), nil, "")},
 		},
 	}
 	for _, tt := range tests {

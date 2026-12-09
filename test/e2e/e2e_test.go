@@ -660,7 +660,7 @@ spec:
 //   - ax-server is unreachable even though a rule names it.
 //   - A task without a Gateway reaches nothing.
 //   - A workspace set up through the Gateway reaches the echo server.
-//   - Editing the Gateway does not affect a task that already runs with it.
+//   - Updating the Gateway applies its rules to a running task that binds it.
 func TestE2E_GatewayEgress(t *testing.T) {
 	ns := defaultAtespace
 	gw := uniqueName("gw-egress")
@@ -765,12 +765,18 @@ func TestE2E_GatewayEgress(t *testing.T) {
 		"Workspace": ws, "Gateway": gw, "Atespace": ns, "URL": echoURL,
 	}))
 
-	// 7. Editing the Gateway does not affect the task, across a suspend and
-	// resume. The edited Gateway no longer allows the echo server.
+	// 7. The running task gets the edited Gateway, which no longer allows the
+	// echo server.
 	env.apply(t, ns, renderYAML(t, gatewayCRUDManifest, map[string]string{"Name": gw, "Atespace": ns, "Host": noRuleHost}))
-	env.mustRunAX(t, ns, "suspend", "task", bound)
-	env.mustRunAX(t, ns, "resume", "task", bound)
-	assertContains(t, "request received after the gateway was edited", received(), "Bearer e2e-token")
+	err := poll(policyCacheWait, time.Second, func() error {
+		if got, want := get(bound, echoURL), unresolved+echoHost; got != want {
+			return fmt.Errorf("GET %s after the gateway was edited = %q, want %q", echoURL, got, want)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
 
 const launcherDoneManifest = `apiVersion: ax.io/v1alpha1

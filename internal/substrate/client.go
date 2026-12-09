@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // ClientOptions configures connection to the Substrate Control API server.
@@ -690,6 +691,57 @@ func (c *Client) EnsureActorEgressPolicy(ctx context.Context, atespace, actorNam
 		return fmt.Errorf("creating egress policy of actor %s/%s: %w", atespace, actorName, err)
 	}
 	return nil
+}
+
+// ReplaceActorEgressPolicy makes rules the actor's egress policy, creating the
+// policy when the actor has none and updating it when its rules differ.
+func (c *Client) ReplaceActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []*ateapipb.EgressRule) error {
+	existing, err := c.GetActorEgressPolicy(ctx, atespace, actorName)
+	if status.Code(err) == codes.NotFound {
+		return c.EnsureActorEgressPolicy(ctx, atespace, actorName, rules)
+	}
+	if err != nil {
+		return fmt.Errorf("getting egress policy of actor %s/%s: %w", atespace, actorName, err)
+	}
+	if slices.EqualFunc(defaultEgressPorts(existing.GetRules()), defaultEgressPorts(rules), func(a, b *ateapipb.EgressRule) bool { return proto.Equal(a, b) }) {
+		return nil
+	}
+	req := &ateapipb.UpdateActorEgressPolicyRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		EgressPolicy: &ateapipb.EgressPolicy{
+			// uid and version are the update's preconditions.
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace: atespace,
+				Name:     egressPolicyName,
+				Uid:      existing.GetMetadata().GetUid(),
+				Version:  existing.GetMetadata().GetVersion(),
+			},
+			Rules: rules,
+		},
+	}
+	if _, err := callWithRetry(ctx, func() (*ateapipb.EgressPolicy, error) {
+		return c.control.UpdateActorEgressPolicy(ctx, req)
+	}); err != nil {
+		return fmt.Errorf("updating egress policy of actor %s/%s: %w", atespace, actorName, err)
+	}
+	return nil
+}
+
+// defaultEgressPorts fills in the ports ate-api-server defaults, so stored rules
+// compare equal to the rules they were created from.
+func defaultEgressPorts(rules []*ateapipb.EgressRule) []*ateapipb.EgressRule {
+	out := make([]*ateapipb.EgressRule, len(rules))
+	for i, r := range rules {
+		r = proto.Clone(r).(*ateapipb.EgressRule)
+		switch {
+		case r.GetHttp() != nil && r.Http.Ports == nil:
+			r.Http.Ports = &ateapipb.Ports{Numbers: []int32{80}}
+		case r.GetHttps() != nil && r.Https.Ports == nil:
+			r.Https.Ports = &ateapipb.Ports{Numbers: []int32{443}}
+		}
+		out[i] = r
+	}
+	return out
 }
 
 // DeleteActor deletes the specified actor from Substrate and blocks until the actor

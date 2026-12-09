@@ -53,9 +53,9 @@ const (
 	defaultRouterServerName      = "atenet-router.ate-system.svc"
 )
 
-// GatewayStore looks up a Gateway resource when lazy workspace snapshot builds
-// resolve Workspace.spec.setup.gateway during task creation. Satisfied by
-// store.Store.
+// GatewayStore looks up a Gateway resource: a task's bound Gateway on every
+// resume, and Workspace.spec.setup.gateway when a lazy workspace snapshot
+// build runs during task creation. Satisfied by store.Store.
 type GatewayStore interface {
 	GetGateway(ctx context.Context, atespace, name string) (*v1alpha1.Gateway, error)
 }
@@ -87,8 +87,10 @@ type TaskManager struct {
 	// Workspace snapshot Tags so task actors start from pre-warmed snapshots.
 	WorkspaceManager *WorkspaceManager
 
-	// GatewayStore resolves Workspace.spec.setup.gateway if a task profile
-	// override triggers a lazy Workspace snapshot build during CreateTask.
+	// GatewayStore resolves the task's bound Gateway on Resume, and
+	// Workspace.spec.setup.gateway if a task profile override triggers a lazy
+	// Workspace snapshot build during CreateTask. Without it, Resume leaves
+	// the actor's egress policy as Create made it.
 	GatewayStore GatewayStore
 }
 
@@ -240,6 +242,44 @@ func (m *TaskManager) bindGateway(ctx context.Context, task *v1alpha1.Task, gw *
 	return nil
 }
 
+// rebindGateway replaces the actor's egress policy with the current rules of
+// the task's bound Gateway. A task without a Gateway gets no policy.
+func (m *TaskManager) rebindGateway(ctx context.Context, task *v1alpha1.Task) error {
+	gwName := task.Spec.GetGateway().GetName()
+	if gwName == "" || m.GatewayStore == nil {
+		return nil
+	}
+	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
+	gw, err := m.GatewayStore.GetGateway(ctx, atespace, gwName)
+	if err != nil {
+		return fmt.Errorf("reading gateway %q: %w", gwName, err)
+	}
+	if err := m.client.ReplaceActorEgressPolicy(ctx, atespace, actorName, gw.GetSpec().GetEgress()); err != nil {
+		return fmt.Errorf("binding gateway %q: %w", gwName, err)
+	}
+	return nil
+}
+
+// ApplyGateway gives the task's actor gw's rules, whatever its state, and
+// reports whether the actor exists. A suspended actor needs them too: the
+// atenet router resumes it without going through Resume.
+func (m *TaskManager) ApplyGateway(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
+	actor, err := m.client.GetActor(ctx, atespace, taskName)
+	if status.Code(err) == codes.NotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("getting actor: %w", err)
+	}
+	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_DELETING {
+		return false, nil
+	}
+	if err := m.client.ReplaceActorEgressPolicy(ctx, atespace, taskName, gw.GetSpec().GetEgress()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Create provisions a new task: it runs ensureSubstrateResources, suspends the
 // task's actor, and then runs bindGateway, so the actor is suspended even when
 // bindGateway fails. A failure to suspend the actor is returned without
@@ -305,9 +345,10 @@ func (m *TaskManager) recoverActor(ctx context.Context, atespace, actorName stri
 	return nil
 }
 
-// Resume reverts a crashed actor to its last snapshot, resumes the task's
-// actor, pushes the task to its runner (v1alpha1.RunnerTaskPath), and waits up
-// to WorkspaceReadyTimeout for the runner to set up the task's workspace and
+// Resume reverts a crashed actor to its last snapshot, applies the bound
+// Gateway's current rules (rebindGateway), resumes the task's actor, pushes
+// the task to its runner (v1alpha1.RunnerTaskPath), and waits up to
+// WorkspaceReadyTimeout for the runner to set up the task's workspace and
 // start the task, recording the result in the WorkspaceReady condition. A
 // runner that does not accept the task in time is a transient error
 // (substrate.IsTransientError): the task is not running, and resuming again
@@ -316,6 +357,9 @@ func (m *TaskManager) recoverActor(ctx context.Context, atespace, actorName stri
 func (m *TaskManager) Resume(ctx context.Context, task *v1alpha1.Task, ws *v1alpha1.Workspace) error {
 	atespace, actorName := task.Metadata.Atespace, task.Metadata.Name
 	if err := m.recoverActor(ctx, atespace, actorName); err != nil {
+		return err
+	}
+	if err := m.rebindGateway(ctx, task); err != nil {
 		return err
 	}
 

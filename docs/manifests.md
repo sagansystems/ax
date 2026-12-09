@@ -88,7 +88,7 @@ To work on content from several sources, put it all in one `Workspace`, for exam
 
 A task binds at most one `Gateway` through `spec.gateway`, for example `gateway: {name: review-bot-gw}`, and can reach only the external hosts that gateway's rules allow. A task with no `gateway` has no external network access. Workspace setup runs in the task's sandbox, so the same rules apply to it: allow the hosts that the workspace's `spec.setup` reaches, such as its Git repositories.
 
-A task gets a copy of the gateway's rules when it is created. Editing the `Gateway` afterwards does not change tasks that already exist; create a new task to pick up the new rules. The bound `Gateway` must already exist in the task's atespace, so list it before the `Task` that binds it, and it cannot be deleted while a task binds it.
+A task gets the gateway's rules when it is created. Updating the `Gateway` applies its new rules to every task that binds it, suspended or not; a running task uses them within about 10 seconds. If Agent Substrate refuses the new rules, `ax apply` fails and the `Gateway` and its tasks keep their previous rules. If applying them to some tasks fails for another reason, `ax apply` reports which tasks failed after saving the `Gateway`; apply it again to retry, or resume a suspended task, which also applies the gateway's current rules. A task that is being resumed or suspended holds its lock while it does, and the update waits at most 10 seconds for it before reporting that task as failed. The bound `Gateway` must already exist in the task's atespace, so list it before the `Task` that binds it, and it cannot be deleted while a task binds it.
 
 If Agent Substrate refuses one of the rules, `ax apply` fails and the task is not created.
 
@@ -256,7 +256,7 @@ Instead of `credentialUri`, a header can take `actorJwt`: the egress gateway the
 
 `ax apply` rejects a rule that:
 
-- uses `*` alone as a hostname, which would match every host, including hosts inside the cluster;
+- uses `*` alone as a hostname in an `http` or `https` rule that sets `effects`, which would send its headers to every host;
 - names an IP address;
 - names `localhost` or a name under it, which would be the egress gateway's own: a task reaches its own localhost without a rule;
 - is a `tlsPassthrough` rule without `ports`.

@@ -61,9 +61,12 @@ func ValidateCustom_GatewaySpec_Egress(_ context.Context, _ operation.Operation,
 			continue
 		}
 		rulePath := fldPath.Index(i).Child(kind)
+		hasEffects := rule.GetHttp().GetEffects() != nil || rule.GetHttps().GetEffects() != nil
 		for j, name := range hostnames {
 			if reason := deniedEgressHostname(name); reason != "" {
 				errs = append(errs, field.Invalid(rulePath.Child("hostnames").Index(j), name, reason))
+			} else if name == "*" && hasEffects {
+				errs = append(errs, field.Invalid(rulePath.Child("hostnames").Index(j), name, "a rule with effects cannot match every host, or its headers would be sent to every host"))
 			}
 		}
 		// Unlike http and https, passthrough has no default port.
@@ -93,8 +96,6 @@ func egressRuleFields(rule *ateapipb.EgressRule) (kind string, hostnames []strin
 // deniedEgressHostname returns why a hostname is not allowed, or "" if it is.
 func deniedEgressHostname(name string) string {
 	switch {
-	case name == "*":
-		return "it matches every host, including hosts inside the cluster"
 	case isIPAddress(name):
 		return "IP addresses cannot be used, name the host instead"
 	case name == "localhost" || strings.HasSuffix(name, ".localhost"):

@@ -25,6 +25,8 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -717,9 +719,8 @@ func TestCreateTask_RequiresBoundGateway(t *testing.T) {
 }
 
 // A task gets its gateway's rules before it can run. If Substrate refuses
-// them, the task is not created. Once the task has them, later changes to the
-// gateway do not affect it.
-func TestServer_GatewayRulesAreCopiedOnce(t *testing.T) {
+// them, the task is not created.
+func TestServer_CreateTaskReportsRefusedGatewayRules(t *testing.T) {
 	ctx := context.Background()
 	mem := memory.NewStore()
 	sub := substratetest.NewServer(t)
@@ -735,16 +736,6 @@ func TestServer_GatewayRulesAreCopiedOnce(t *testing.T) {
 			t.Fatalf("SaveGateway: %v", err)
 		}
 	}
-	hostname := func() string {
-		t.Helper()
-		policy, ok := sub.EgressPolicy("default", "task")
-		if !ok {
-			return ""
-		}
-		return policy.GetRules()[0].GetHttps().GetHostnames()[0]
-	}
-	suspend := &v1alpha1.SuspendTaskRequest{Name: "task"}
-	resume := &v1alpha1.ResumeTaskRequest{Name: "task"}
 
 	const substrateMsg = `egress_policy.rules[0].https.hostnames[0]: Invalid value: "a.example.com": refused`
 	refused := substratetest.Errors{CreateEgressPolicy: status.Error(codes.InvalidArgument, substrateMsg)}
@@ -764,29 +755,448 @@ func TestServer_GatewayRulesAreCopiedOnce(t *testing.T) {
 	if _, err := srv.CreateTask(ctx, create); err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
+}
 
-	// From then on the task keeps these rules. Editing or deleting the gateway
-	// does not change them or stop a suspend or resume, even when Substrate
-	// would refuse the new rules.
-	sub.SetErrors(refused)
-	saveGateway("b.example.com")
-	if _, err := srv.SuspendTask(ctx, suspend); err != nil {
-		t.Fatalf("SuspendTask after the gateway changed: %v", err)
+func TestServer_UpdateGatewayAppliesToRunningTasks(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	srv := server.NewServer(mem, tm)
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
 	}
-	if _, err := srv.ResumeTask(ctx, resume); err != nil {
-		t.Fatalf("ResumeTask after the gateway changed: %v", err)
+	hostname := func(task string) string {
+		t.Helper()
+		policy, ok := sub.EgressPolicy("default", task)
+		if !ok {
+			return ""
+		}
+		return policy.GetRules()[0].GetHttps().GetHostnames()[0]
 	}
-	if err := mem.DeleteGateway(ctx, "default", "gw"); err != nil {
-		t.Fatalf("DeleteGateway: %v", err)
+	update := func(hostname string) error {
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway(hostname)})
+		return err
 	}
-	if _, err := srv.SuspendTask(ctx, suspend); err != nil {
-		t.Fatalf("SuspendTask after the gateway was deleted: %v", err)
+
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
 	}
-	if _, err := srv.ResumeTask(ctx, resume); err != nil {
-		t.Fatalf("ResumeTask after the gateway was deleted: %v", err)
+	for _, name := range []string{"running-1", "running-2", "suspended", "unbound"} {
+		spec := &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}}
+		if name != "unbound" {
+			spec.Gateway = &v1alpha1.GatewayRef{Name: "gw"}
+		}
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: name}, Spec: spec}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
 	}
-	if got := hostname(); got != "a.example.com" {
-		t.Errorf("actor's rule after the gateway changed = %q, want a.example.com", got)
+	for _, name := range []string{"running-1", "running-2", "unbound"} {
+		if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: name}); err != nil {
+			t.Fatalf("ResumeTask(%s): %v", name, err)
+		}
+	}
+
+	if err := update("b.example.com"); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	// A suspended task gets the rules too: the atenet router can resume it
+	// without going through ResumeTask.
+	for task, want := range map[string]string{"running-1": "b.example.com", "running-2": "b.example.com", "suspended": "b.example.com", "unbound": ""} {
+		if got := hostname(task); got != want {
+			t.Errorf("after UpdateGateway, %s allows %q, want %q", task, got, want)
+		}
+	}
+
+	// One actor's update fails: the gateway is saved, the others get it, and
+	// applying it again retries.
+	sub.SetOnUpdateEgressPolicy(func(_, actor string) error {
+		if actor == "running-1" {
+			return status.Error(codes.FailedPrecondition, "refused")
+		}
+		return nil
+	})
+	err := update("c.example.com")
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, `task "running-1"`) || strings.Contains(msg, "running-2") {
+		t.Fatalf("UpdateGateway with running-1 refusing = %v, want Unavailable naming only running-1", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "c.example.com" {
+		t.Errorf("stored gateway = %v, want it saved with c.example.com", gw)
+	}
+	if got1, got2 := hostname("running-1"), hostname("running-2"); got1 != "b.example.com" || got2 != "c.example.com" {
+		t.Errorf("after a partial failure running-1 allows %q and running-2 %q, want b.example.com and c.example.com", got1, got2)
+	}
+	sub.SetOnUpdateEgressPolicy(nil)
+	if err := update("c.example.com"); err != nil {
+		t.Fatalf("UpdateGateway retry: %v", err)
+	}
+	if got := hostname("running-1"); got != "c.example.com" {
+		t.Errorf("after the retry running-1 allows %q, want c.example.com", got)
+	}
+
+	// Agent Substrate refuses the rules for one task: the gateway keeps its
+	// previous rules, and so does every task, including one that took them.
+	sub.SetOnUpdateEgressPolicy(func(_, actor string) error {
+		if actor == "running-2" {
+			return status.Error(codes.InvalidArgument, "egress_policy.rules[0]: refused")
+		}
+		return nil
+	})
+	err = update("d.example.com")
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.InvalidArgument || !strings.Contains(msg, "not changed") || !strings.Contains(msg, "egress_policy.rules[0]: refused") {
+		t.Fatalf("UpdateGateway with refused rules = %v, want InvalidArgument saying the gateway was not changed", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "c.example.com" {
+		t.Errorf("stored gateway after a refusal = %v, want c.example.com", gw)
+	}
+	for _, task := range []string{"running-1", "running-2", "suspended"} {
+		if got := hostname(task); got != "c.example.com" {
+			t.Errorf("after a refusal %s allows %q, want c.example.com", task, got)
+		}
+	}
+}
+
+// UpdateGateway lists the bound tasks before it locks each one. A task rebound
+// to another Gateway in between keeps its rules.
+func TestServer_UpdateGatewaySkipsTaskReboundAfterListing(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	locker := &hookLocker{Locker: lock.NewMemoryLocker()}
+	srv := server.NewServer(mem, tm, server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task"}); err != nil {
+		t.Fatalf("ResumeTask: %v", err)
+	}
+
+	locker.beforeLock = func(kind, name string) error {
+		if kind != "task" || name != "task" {
+			return nil
+		}
+		task, err := mem.GetTask(ctx, "default", "task")
+		if err != nil {
+			return err
+		}
+		task.Spec.Gateway = &v1alpha1.GatewayRef{Name: "other"}
+		return mem.SaveTask(ctx, task)
+	}
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	policy, _ := sub.EgressPolicy("default", "task")
+	if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != "a.example.com" {
+		t.Errorf("rebound task allows %q, want a.example.com (unchanged)", got)
+	}
+}
+
+// A Gateway updated while a task binding it is created, after CreateTask read
+// it, reaches the task: the update did not list the unsaved task.
+func TestServer_CreateTaskAppliesGatewayUpdatedDuringCreate(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	locker := &hookLocker{Locker: lock.NewMemoryLocker()}
+	srv := server.NewServer(mem, newTestTaskManager(sub), server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	locker.beforeRLock = func(kind string) error {
+		if kind != "gateway" {
+			return nil
+		}
+		locker.beforeRLock = nil
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+		return err
+	}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	policy, _ := sub.EgressPolicy("default", "task")
+	if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != "b.example.com" {
+		t.Errorf("task created during a gateway update allows %q, want b.example.com", got)
+	}
+}
+
+// ctxSaveGatewayStore fails SaveGateway once ctx is done, as PostgreSQL does.
+type ctxSaveGatewayStore struct{ store.Store }
+
+func (s ctxSaveGatewayStore) SaveGateway(ctx context.Context, gw *v1alpha1.Gateway) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.SaveGateway(ctx, gw)
+}
+
+// A refused update is undone even when the request's deadline passes while
+// another task's lock is awaited.
+func TestServer_UpdateGatewayUndoesRefusalAfterDeadline(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	locker := lock.NewMemoryLocker()
+	srv := server.NewServer(ctxSaveGatewayStore{mem}, newTestTaskManager(sub), server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	for _, name := range []string{"refusing", "locked"} {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+	}
+	unlock, err := locker.Lock(ctx, "task", "default", "locked")
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer unlock()
+	sub.SetOnUpdateEgressPolicy(func(_, _ string) error { return status.Error(codes.InvalidArgument, "refused") })
+
+	reqCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, err := srv.UpdateGateway(reqCtx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("UpdateGateway with refused rules = %v, want InvalidArgument", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "a.example.com" {
+		t.Errorf("stored gateway after a refusal past the deadline = %v, want a.example.com", gw)
+	}
+}
+
+// stallGetTaskStore blocks GetTask, once stall is set, until release is closed,
+// and reports each task it blocks on started.
+type stallGetTaskStore struct {
+	store.Store
+	stall   atomic.Bool
+	started chan string
+	release chan struct{}
+}
+
+func (s *stallGetTaskStore) GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error) {
+	if s.stall.Load() {
+		s.started <- name
+		<-s.release
+	}
+	return s.Store.GetTask(ctx, atespace, name)
+}
+
+// signalLocker reports on locked the name of every task lock it acquires.
+type signalLocker struct {
+	lock.Locker
+	locked chan string
+}
+
+func (l *signalLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	unlock, err := l.Locker.Lock(ctx, kind, atespace, name)
+	if err == nil && kind == "task" {
+		l.locked <- name
+	}
+	return unlock, err
+}
+
+// A task waiting behind stalled updates for a free slot gives up its lock
+// within the per-task budget, so its own lifecycle calls are not blocked.
+func TestServer_UpdateGatewayReleasesLockWaitingForSlot(t *testing.T) {
+	ctx := context.Background()
+	st := &stallGetTaskStore{Store: memory.NewStore(), started: make(chan string, 16), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseStalled := func() {
+		releaseOnce.Do(func() {
+			st.stall.Store(false)
+			close(st.release)
+		})
+	}
+	t.Cleanup(releaseStalled)
+	sub := substratetest.NewServer(t)
+	locker := &signalLocker{Locker: lock.NewMemoryLocker(), locked: make(chan string, 64)}
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{Locker: locker, GatewayTaskLockTimeout: 300 * time.Millisecond})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	tasks := map[string]bool{}
+	for i := range 9 {
+		name := fmt.Sprintf("task-%d", i)
+		tasks[name] = true
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+	}
+
+	for len(locker.locked) > 0 {
+		<-locker.locked
+	}
+	st.stall.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+		done <- err
+	}()
+	for range 8 {
+		select {
+		case name := <-st.started:
+			delete(tasks, name)
+		case <-time.After(5 * time.Second):
+			t.Fatal("fewer than 8 tasks reached the store")
+		}
+	}
+	var waiting string
+	for name := range tasks {
+		waiting = name
+	}
+	// Wait until UpdateGateway has taken the waiting task's lock; it may
+	// already have released it again.
+	for name := ""; name != waiting; {
+		select {
+		case name = <-locker.locked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("UpdateGateway never locked %s", waiting)
+		}
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	unlock, err := locker.Locker.Lock(lockCtx, "task", "default", waiting)
+	if err != nil {
+		t.Fatalf("%s stayed locked while it waited for a slot: %v", waiting, err)
+	}
+	unlock()
+	releaseStalled()
+
+	err = <-done
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, fmt.Sprintf("task %q", waiting)) || !strings.Contains(msg, "update slot") {
+		t.Fatalf("UpdateGateway = %v, want Unavailable naming %s's slot wait", err, waiting)
+	}
+}
+
+// UpdateGateway does not wait indefinitely for a task whose lock is held, such
+// as by a slow Resume: it reports that task and still updates the others. It
+// waits for the tasks at the same time, not one after another.
+func TestServer_UpdateGatewayBoundsTaskLockWait(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	locker := lock.NewMemoryLocker()
+	const lockTimeout = 300 * time.Millisecond
+	srv := server.NewServer(mem, tm, server.Options{Locker: locker, GatewayTaskLockTimeout: lockTimeout})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	// More than UpdateGateway updates at once: their lock waits still overlap.
+	var busy []string
+	for i := range 10 {
+		busy = append(busy, fmt.Sprintf("busy-%d", i))
+	}
+	for _, name := range append([]string{"free"}, busy...) {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+		if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: name}); err != nil {
+			t.Fatalf("ResumeTask(%s): %v", name, err)
+		}
+	}
+	for _, name := range busy {
+		unlock, err := locker.Lock(ctx, "task", "default", name)
+		if err != nil {
+			t.Fatalf("Lock(%s): %v", name, err)
+		}
+		defer unlock()
+	}
+
+	start := time.Now()
+	_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+	if elapsed := time.Since(start); elapsed >= 2*lockTimeout {
+		t.Errorf("UpdateGateway took %v with %d tasks locked, want under %v", elapsed, len(busy), 2*lockTimeout)
+	}
+	msg := status.Convert(err).Message()
+	if status.Code(err) != codes.Unavailable || !strings.Contains(msg, "task's lock") || strings.Contains(msg, `task "free"`) {
+		t.Fatalf("UpdateGateway with tasks locked = %v, want Unavailable naming the locked tasks", err)
+	}
+	for _, name := range busy {
+		if !strings.Contains(msg, fmt.Sprintf("task %q", name)) {
+			t.Errorf("UpdateGateway error %q does not name %s", msg, name)
+		}
+	}
+	want := map[string]string{"free": "b.example.com"}
+	for _, name := range busy {
+		want[name] = "a.example.com"
+	}
+	for task, want := range want {
+		policy, _ := sub.EgressPolicy("default", task)
+		if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != want {
+			t.Errorf("%s allows %q, want %q", task, got, want)
+		}
 	}
 }
 
@@ -1411,11 +1821,21 @@ func TestServer_CreateTask_FailureLeavesNothing(t *testing.T) {
 	assertNothingLeft()
 }
 
-// hookLocker runs beforeRLock, if set, before it takes a shared lock, and
-// fails the lock with the error that returns.
+// hookLocker runs beforeRLock or beforeLock, if set, before it takes a shared
+// or exclusive lock, and fails the lock with the error that returns.
 type hookLocker struct {
 	lock.Locker
 	beforeRLock func(kind string) error
+	beforeLock  func(kind, name string) error
+}
+
+func (l *hookLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	if l.beforeLock != nil {
+		if err := l.beforeLock(kind, name); err != nil {
+			return nil, err
+		}
+	}
+	return l.Locker.Lock(ctx, kind, atespace, name)
 }
 
 func (l *hookLocker) RLock(ctx context.Context, kind, atespace, name string) (func(), error) {

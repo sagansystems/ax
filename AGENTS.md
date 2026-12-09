@@ -68,6 +68,7 @@ Load the matching skill before editing:
 | Skill | Load when |
 |---|---|
 | `/substrate` | Touching `internal/substrate`, `internal/install`, `internal/guest`, `internal/metadata`, or any `ate-system` address; bumping Substrate; triaging E2E |
+| `/sync-contract` | After any code change, before declaring it done |
 
 Skills live in `skills/<name>/SKILL.md`. Add a row here when you add one.
 
@@ -110,6 +111,7 @@ so upstream syncs merge cleanly.
 - **Locks primary key upgrade** in `internal/store/postgres/schema.sql`
   matches only our `locks` table (`'locks'::regclass`). See
   `docs/upstream/locks-migration-schema.md`.
+- **`/sync-contract`** skill is kept; upstream removed it in google/ax#783.
 - **`docs/upstream/`** holds the write-ups of fork patches held for upstream;
   its README lists their status.
 
@@ -117,3 +119,4 @@ so upstream syncs merge cleanly.
 
 1. `make verify`, the build, and `go test ./...` pass.
 2. The Postgres, E2E, or local install tier passes if you touched that area.
+3. `/sync-contract` finds `AGENTS.md` and `skills/` in step with the code.

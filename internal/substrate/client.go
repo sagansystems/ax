@@ -21,7 +21,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -152,26 +154,6 @@ func NewClientWithOptions(opts ClientOptions, extraDialOpts ...grpc.DialOption) 
 	}, nil
 }
 
-// NewClient establishes a connection to the Substrate Control API server.
-func NewClient(target string, opts ...grpc.DialOption) (*Client, error) {
-	if len(opts) > 0 {
-		if target == "" {
-			target = "api.ate-system.svc.cluster.local:443"
-		}
-		conn, err := grpc.NewClient(target, opts...)
-		if err != nil {
-			return nil, fmt.Errorf("failed to connect to Substrate control service at %s: %w", target, err)
-		}
-		return &Client{
-			conn:    conn,
-			control: ateapipb.NewControlClient(conn),
-		}, nil
-	}
-
-	// Auto-configure options when no explicit dial options given
-	return NewClientWithOptions(ClientOptions{Target: target})
-}
-
 // Close closes the gRPC connection.
 func (c *Client) Close() error {
 	if c.conn != nil {
@@ -189,10 +171,9 @@ func (c *Client) EnsureAtespace(ctx context.Context, atespace string) error {
 			},
 		},
 	}
-	err := retryOnCodes(ctx, func() error {
-		_, err := c.control.CreateAtespace(ctx, req)
-		return err
-	}, codes.Unavailable)
+	_, err := callWithRetry(ctx, func() (*ateapipb.Atespace, error) {
+		return c.control.CreateAtespace(ctx, req)
+	})
 	if err != nil && status.Code(err) != codes.AlreadyExists {
 		return fmt.Errorf("creating atespace %q: %w", atespace, err)
 	}
@@ -207,25 +188,15 @@ func (c *Client) GetActorTemplate(ctx context.Context, atespace, templateName st
 			Name:     templateName,
 		},
 	}
-	var tmpl *ateapipb.ActorTemplate
-	err := retryOnCodes(ctx, func() error {
-		var err error
-		tmpl, err = c.control.GetActorTemplate(ctx, req)
-		return err
-	}, codes.Unavailable)
-	return tmpl, err
+	return callWithRetry(ctx, func() (*ateapipb.ActorTemplate, error) {
+		return c.control.GetActorTemplate(ctx, req)
+	})
 }
 
 const (
-	// SystemInfoMountPath holds trust-bundle.pem, atespace and name; atelet
-	// rewrites them on every run and restore.
-	SystemInfoMountPath = "/run/ate/egress-trust-bundle"
-	systemInfoVolume    = "system-info"
-
-	// egressPolicyName is the name of an actor's singleton egress policy.
-	egressPolicyName = "default"
-
-	DefaultGuestCommand = "/usr/local/bin/ax-task-runner"
+	// RunnerVolumeName names the read-only image volume that carries the
+	// runner; see BuildActorTemplate.
+	RunnerVolumeName = "ax-runner"
 
 	// defaultRetryAttempts is the maximum number of calls retryOnCodes makes. With
 	// exponential backoff from defaultRetryInterval capped at maxRetryInterval
@@ -264,7 +235,7 @@ func IsTransientError(err error) bool {
 	}
 	if st, ok := status.FromError(err); ok {
 		switch st.Code() {
-		case codes.Unavailable, codes.DeadlineExceeded:
+		case codes.Unavailable, codes.DeadlineExceeded, codes.Aborted:
 			return true
 		}
 	}
@@ -298,6 +269,19 @@ func retryOnCodes(ctx context.Context, fn func() error, retryable ...codes.Code)
 	return err
 }
 
+// callWithRetry runs fn with retryOnCodes, always retrying codes.Unavailable
+// plus any additional retryable codes (such as codes.Aborted).
+func callWithRetry[T any](ctx context.Context, fn func() (T, error), extraRetryable ...codes.Code) (T, error) {
+	var out T
+	retryable := append([]codes.Code{codes.Unavailable}, extraRetryable...)
+	err := retryOnCodes(ctx, func() error {
+		var callErr error
+		out, callErr = fn()
+		return callErr
+	}, retryable...)
+	return out, err
+}
+
 const (
 	// DefaultCPUMillicores is the default CPU limit (1 core) applied to an
 	// ActorTemplate when a Task omits spec.resources.limits.cpu.
@@ -307,49 +291,18 @@ const (
 	DefaultMemoryBytes int64 = 512 << 20
 )
 
-// ResourceLimits translates a Task's resource limits into the Substrate
-// ActorTemplate resources block. Substrate sizes a sandbox by limits alone
-// (requests are rejected by v1alpha1.ValidateResources). It returns nil when no
-// limit is set so the template uses the default sandbox limits.
-func ResourceLimits(reqs *v1alpha1.ResourcesSpec) *ateapipb.ResourceRequirements {
-	limits := reqs.GetLimits()
-	cpuStr := limits.GetCpu()
-	memStr := limits.GetMemory()
-	if cpuStr == "" && memStr == "" {
-		return nil
-	}
-	out := &ateapipb.Resources{
-		CpuMillicores: DefaultCPUMillicores,
-		MemoryBytes:   DefaultMemoryBytes,
-	}
-	if cpuStr != "" {
-		if cpu, err := v1alpha1.ParseCPUMillicores(cpuStr); err == nil {
-			out.CpuMillicores = cpu
-		}
-	}
-	if memStr != "" {
-		if mem, err := v1alpha1.ParseMemoryBytes(memStr); err == nil {
-			out.MemoryBytes = mem
-		}
-	}
-	return &ateapipb.ResourceRequirements{Limits: out}
-}
-
 // BuildActorTemplate constructs a Substrate ActorTemplate based on the standard ate-env specification.
+// Its container runs ax-runner from runnerVolumeImage, a digest-pinned runner volume image
+// (Dockerfile.runner-volume) mounted read-only at v1alpha1.RunnerMountPath, so image needs no
+// AX binaries.
 // A nil resources applies DefaultCPUMillicores and DefaultMemoryBytes.
 // snapshotsBucket sets the template-level snapshot storage location; note that Substrate rejects
 // a non-empty storage_location with InvalidArgument (Forbidden) unless the Substrate cluster has
 // the PerTemplateSnapshotLocation preview feature gate enabled. Leaving snapshotsBucket empty uses
 // Substrate's cluster-wide snapshot storage location.
-func BuildActorTemplate(atespace, name, image string, envMap map[string]string, command []string, snapshotsBucket string, resources *ateapipb.ResourceRequirements) *ateapipb.ActorTemplate {
+func BuildActorTemplate(atespace, name, image, runnerVolumeImage string, envMap map[string]string, snapshotsBucket string, resources *ateapipb.ResourceRequirements) *ateapipb.ActorTemplate {
 	if atespace == "" {
-		atespace = "default"
-	}
-	if image == "" {
-		image = v1alpha1.DefaultTaskImage
-	}
-	if len(command) == 0 {
-		command = []string{DefaultGuestCommand}
+		atespace = v1alpha1.DefaultAtespace
 	}
 	var envList []*ateapipb.EnvVar
 	for k, v := range envMap {
@@ -376,6 +329,7 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 	if snapshotsBucket != "" {
 		snapCfg.StorageLocation = snapshotsBucket
 	}
+	trustBundleDir, trustBundleFile := path.Split(v1alpha1.EgressTrustBundlePath)
 
 	return &ateapipb.ActorTemplate{
 		Metadata: &ateapipb.ResourceMetadata{
@@ -385,47 +339,48 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 		Containers: []*ateapipb.Container{{
 			Name:    "guest",
 			Image:   image,
-			Command: command,
+			Command: []string{path.Join(v1alpha1.RunnerMountPath, "ax-runner")},
 			Env:     envList,
-			// Substrate only enables egress once this probe passes, and
-			// workspace setup needs egress, so this can't wait on /readyz.
 			WakeupProbe: &ateapipb.WakeupProbe{
 				HttpGet: &ateapipb.HttpGetAction{
-					Path: "/healthz",
+					Path: "/readyz",
 					Port: 80,
+				},
+			},
+			SecurityContext: &ateapipb.SecurityContext{
+				Capabilities: &ateapipb.Capabilities{
+					Add: []string{"SETUID", "SETGID", "CHOWN"},
 				},
 			},
 			VolumeMounts: []*ateapipb.VolumeMount{{
 				Name:      "workspace",
 				MountPath: "/workspace",
 			}, {
-				Name:      systemInfoVolume,
-				MountPath: SystemInfoMountPath,
+				Name:      "egress-trust-bundle",
+				MountPath: path.Clean(trustBundleDir),
+			}, {
+				Name:      RunnerVolumeName,
+				MountPath: v1alpha1.RunnerMountPath,
 			}},
 		}},
 		Volumes: []*ateapipb.Volume{{
 			Name:       "workspace",
 			DurableDir: &ateapipb.DurableDirVolumeSource{},
 		}, {
-			Name: systemInfoVolume,
+			// Mounted for every task, with or without a gateway, so that TLS
+			// verifies whether or not something on the way out intercepts it.
+			Name: "egress-trust-bundle",
 			SystemInfo: &ateapipb.SystemInfoVolumeSource{
 				DataSources: []*ateapipb.SystemInfoDataSource{{
 					TrustBundle: &ateapipb.TrustBundleDataSource{
 						Names: []string{"egress-mitm.ate.dev", "system-roots.ate.dev"},
-						Path:  "trust-bundle.pem",
-					},
-				}, {
-					ActorMetadata: &ateapipb.ActorMetadataDataSource{
-						Items: []*ateapipb.ActorMetadataItem{{
-							Field: ateapipb.ActorMetadataField_ACTOR_METADATA_FIELD_ATESPACE,
-							Path:  "atespace",
-						}, {
-							Field: ateapipb.ActorMetadataField_ACTOR_METADATA_FIELD_NAME,
-							Path:  "name",
-						}},
+						Path:  trustBundleFile,
 					},
 				}},
 			},
+		}, {
+			Name:  RunnerVolumeName,
+			Image: &ateapipb.ImageVolumeSource{Reference: runnerVolumeImage},
 		}},
 		SnapshotConfig: snapCfg,
 		Resources: &ateapipb.ResourceRequirements{
@@ -437,120 +392,164 @@ func BuildActorTemplate(atespace, name, image string, envMap map[string]string, 
 	}
 }
 
-// EnsureActorTemplateWithImage creates an ActorTemplate using the specified container image,
-// resource limits (nil for default limits), and optional environment variables.
-func (c *Client) EnsureActorTemplateWithImage(ctx context.Context, baseAtespace, baseTemplate, targetAtespace, targetTemplate, image string, resources *ateapipb.ResourceRequirements, extraEnv ...map[string]string) (*ateapipb.ActorTemplate, error) {
-	existing, err := c.GetActorTemplate(ctx, targetAtespace, targetTemplate)
+// EnsureActorTemplate returns the named ActorTemplate if it already exists, or
+// creates it from tmpl idempotently.
+func (c *Client) EnsureActorTemplate(ctx context.Context, tmpl *ateapipb.ActorTemplate) (*ateapipb.ActorTemplate, error) {
+	atespace := tmpl.GetMetadata().GetAtespace()
+	name := tmpl.GetMetadata().GetName()
+	existing, err := c.GetActorTemplate(ctx, atespace, name)
 	if err == nil && existing != nil {
 		return existing, nil
 	}
-
-	envMap := make(map[string]string)
-	for _, envs := range extraEnv {
-		for k, v := range envs {
-			envMap[k] = v
-		}
+	if err != nil && status.Code(err) != codes.NotFound {
+		return nil, fmt.Errorf("getting actor template %s/%s: %w", atespace, name, err)
 	}
 
-	tmpl := BuildActorTemplate(targetAtespace, targetTemplate, image, envMap, nil, "", resources)
-	req := &ateapipb.CreateActorTemplateRequest{
-		ActorTemplate: tmpl,
-	}
-	var created *ateapipb.ActorTemplate
-	err = retryOnCodes(ctx, func() error {
-		var err error
-		created, err = c.control.CreateActorTemplate(ctx, req)
-		return err
-	}, codes.Unavailable)
+	req := &ateapipb.CreateActorTemplateRequest{ActorTemplate: tmpl}
+	created, err := callWithRetry(ctx, func() (*ateapipb.ActorTemplate, error) {
+		return c.control.CreateActorTemplate(ctx, req)
+	})
 	if err != nil && status.Code(err) != codes.AlreadyExists {
-		return nil, fmt.Errorf("creating actor template %s/%s: %w", targetAtespace, targetTemplate, err)
+		return nil, fmt.Errorf("creating actor template %s/%s: %w", atespace, name, err)
 	}
 	if created != nil {
 		return created, nil
 	}
-	return c.GetActorTemplate(ctx, targetAtespace, targetTemplate)
+	// Another caller created the same template concurrently (AlreadyExists);
+	// fetch the winner's template so the returned metadata/UID is populated.
+	return c.GetActorTemplate(ctx, atespace, name)
+}
+
+// EnsureActorTemplateWithImage creates an ActorTemplate using the specified container image,
+// runner volume image, resource limits (nil for default limits), and optional
+// environment variables.
+//
+// TODO: Remove once TaskManager migrates from per-task templates to shared
+// Profile ActorTemplates via EnsureActorTemplate.
+func (c *Client) EnsureActorTemplateWithImage(ctx context.Context, baseAtespace, baseTemplate, targetAtespace, targetTemplate, image, runnerVolumeImage string, resources *ateapipb.ResourceRequirements, extraEnv ...map[string]string) (*ateapipb.ActorTemplate, error) {
+	envMap := make(map[string]string)
+	for _, envs := range extraEnv {
+		maps.Copy(envMap, envs)
+	}
+	tmpl := BuildActorTemplate(targetAtespace, targetTemplate, image, runnerVolumeImage, envMap, "", resources)
+	return c.EnsureActorTemplate(ctx, tmpl)
 }
 
 // EnsureActor creates an Actor in the specified atespace deriving from an ActorTemplate.
 func (c *Client) EnsureActor(ctx context.Context, atespace, actorName, templateAtespace, templateName string) (*ateapipb.Actor, error) {
-	req := &ateapipb.CreateActorRequest{
-		Actor: &ateapipb.Actor{
-			Metadata: &ateapipb.ResourceMetadata{
-				Atespace: atespace,
-				Name:     actorName,
-			},
-			ActorTemplate: &ateapipb.ObjectRef{
-				Atespace: templateAtespace,
-				Name:     templateName,
-			},
-		},
+	return c.EnsureActorFromTag(ctx, atespace, actorName, templateAtespace, templateName, "")
+}
+
+// EnsureActorFromTag creates an Actor in atespace deriving from an ActorTemplate,
+// seeded from sourceTagName (a Workspace snapshot Tag) when non-empty.
+func (c *Client) EnsureActorFromTag(ctx context.Context, atespace, actorName, templateAtespace, templateName, sourceTagName string) (*ateapipb.Actor, error) {
+	actorSpec := &ateapipb.Actor{
+		Metadata:      &ateapipb.ResourceMetadata{Atespace: atespace, Name: actorName},
+		ActorTemplate: &ateapipb.ObjectRef{Atespace: templateAtespace, Name: templateName},
 	}
-	var actor *ateapipb.Actor
-	err := retryOnCodes(ctx, func() error {
-		var err error
-		actor, err = c.control.CreateActor(ctx, req)
-		return err
-	}, codes.Unavailable)
-	if err != nil {
-		if status.Code(err) == codes.AlreadyExists {
-			existing, getErr := c.GetActor(ctx, atespace, actorName)
-			if getErr == nil && existing != nil {
-				state := existing.GetStatus().GetState()
-				if state == ateapipb.ActorState_ACTOR_STATE_CRASHED {
-					// Revert to the last snapshot so the workspace survives the crash.
-					var reverted *ateapipb.RevertActorResponse
-					revertErr := retryOnCodes(ctx, func() error {
-						var err error
-						reverted, err = c.control.RevertActor(ctx, &ateapipb.RevertActorRequest{
-							Actor: &ateapipb.ObjectRef{
-								Atespace: atespace,
-								Name:     actorName,
-							},
-						})
-						return err
-					}, codes.Unavailable)
-					if revertErr == nil {
-						slog.Warn("existing actor is crashed, reverted to its last snapshot", "actor", actorName)
-						return reverted.GetActor(), nil
-					}
-					slog.Warn("existing actor is crashed and could not be reverted, deleting and recreating", "actor", actorName, "error", revertErr)
-					if err := c.DeleteActor(ctx, atespace, actorName); err != nil {
-						return nil, err
-					}
-					err = retryOnCodes(ctx, func() error {
-						var err error
-						actor, err = c.control.CreateActor(ctx, req)
-						return err
-					}, codes.Unavailable)
-					if err == nil {
-						return actor, nil
-					}
-					return nil, fmt.Errorf("recreating actor %s/%s after crash: %w", atespace, actorName, err)
-				}
-				if state == ateapipb.ActorState_ACTOR_STATE_DELETING {
-					// Wait briefly for previous actor deletion to finalize before recreating
-					for i := 0; i < actorDeletingWaitAttempts; i++ {
-						select {
-						case <-ctx.Done():
-							return nil, ctx.Err()
-						case <-time.After(actorDeletingWaitInterval):
-						}
-						actor, err = c.control.CreateActor(ctx, req)
-						if err == nil {
-							return actor, nil
-						}
-						if status.Code(err) != codes.AlreadyExists {
-							break
-						}
-					}
-					return nil, fmt.Errorf("actor %s/%s is still deleting; please retry", atespace, actorName)
-				}
-			}
-			return existing, getErr
+	if sourceTagName != "" {
+		actorSpec.SourceTag = &ateapipb.ObjectRef{Atespace: atespace, Name: sourceTagName}
+	}
+	req := &ateapipb.CreateActorRequest{Actor: actorSpec}
+
+	actor, err := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
+		return c.control.CreateActor(ctx, req)
+	})
+	if err == nil {
+		return actor, nil
+	}
+	if status.Code(err) == codes.AlreadyExists {
+		return c.resolveExistingActor(ctx, req, atespace, actorName)
+	}
+	return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
+}
+
+// resolveExistingActor handles AlreadyExists when EnsureActor/EnsureActorFromTag
+// is called for an actor that an earlier attempt left on Substrate.
+func (c *Client) resolveExistingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
+	existing, err := c.GetActor(ctx, atespace, actorName)
+	if status.Code(err) == codes.NotFound {
+		// Previous deleting actor finished removal right after CreateActor returned AlreadyExists.
+		actor, createErr := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
+			return c.control.CreateActor(ctx, req)
+		})
+		if createErr != nil {
+			return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, createErr)
 		}
-		return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
+		return actor, nil
+	}
+	if err != nil || existing == nil {
+		return existing, err
+	}
+	switch existing.GetStatus().GetState() {
+	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
+		return c.recoverCrashedActor(ctx, req, atespace, actorName)
+	case ateapipb.ActorState_ACTOR_STATE_DELETING:
+		return c.recreateDeletingActor(ctx, req, atespace, actorName)
+	default:
+		return existing, nil
+	}
+}
+
+// recoverCrashedActor rolls a crashed actor back to its last snapshot via
+// RevertActor so the workspace volume survives the crash. If RevertActor fails
+// (for example when the actor crashed before taking any snapshot), it deletes
+// and recreates the actor from scratch.
+func (c *Client) recoverCrashedActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
+	// Revert to the last snapshot so the workspace survives the crash.
+	reverted, revertErr := c.RevertActor(ctx, atespace, actorName)
+	if revertErr == nil {
+		slog.Warn("existing actor is crashed, reverted to its last snapshot", "actor", actorName)
+		return reverted, nil
+	}
+
+	slog.Warn("existing actor is crashed and could not be reverted, deleting and recreating", "actor", actorName, "error", revertErr)
+	if err := c.DeleteActor(ctx, atespace, actorName); err != nil {
+		return nil, err
+	}
+	actor, err := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
+		return c.control.CreateActor(ctx, req)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("recreating actor %s/%s after crash: %w", atespace, actorName, err)
 	}
 	return actor, nil
+}
+
+// RevertActor rolls the actor back to its last snapshot.
+func (c *Client) RevertActor(ctx context.Context, atespace, actorName string) (*ateapipb.Actor, error) {
+	reverted, err := callWithRetry(ctx, func() (*ateapipb.RevertActorResponse, error) {
+		return c.control.RevertActor(ctx, &ateapipb.RevertActorRequest{
+			Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		})
+	}, codes.Aborted)
+	if err != nil {
+		return nil, fmt.Errorf("reverting actor %s/%s: %w", atespace, actorName, err)
+	}
+	return reverted.GetActor(), nil
+}
+
+// recreateDeletingActor waits briefly for a previous actor of the same name to
+// finish deleting before recreating it.
+func (c *Client) recreateDeletingActor(ctx context.Context, req *ateapipb.CreateActorRequest, atespace, actorName string) (*ateapipb.Actor, error) {
+	// Wait briefly for previous actor deletion to finalize before recreating.
+	for i := 0; i < actorDeletingWaitAttempts; i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(actorDeletingWaitInterval):
+		}
+		actor, err := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
+			return c.control.CreateActor(ctx, req)
+		})
+		if err == nil {
+			return actor, nil
+		}
+		if status.Code(err) != codes.AlreadyExists {
+			return nil, fmt.Errorf("creating actor %s/%s: %w", atespace, actorName, err)
+		}
+	}
+	return nil, fmt.Errorf("actor %s/%s is still deleting; please retry", atespace, actorName)
 }
 
 // ResumeActor resumes the specified actor onto a worker and returns the worker details.
@@ -561,12 +560,9 @@ func (c *Client) ResumeActor(ctx context.Context, atespace, actorName string) (*
 			Name:     actorName,
 		},
 	}
-	var resp *ateapipb.ResumeActorResponse
-	err := retryOnCodes(ctx, func() error {
-		var err error
-		resp, err = c.control.ResumeActor(ctx, req)
-		return err
-	}, codes.Aborted, codes.Unavailable)
+	resp, err := callWithRetry(ctx, func() (*ateapipb.ResumeActorResponse, error) {
+		return c.control.ResumeActor(ctx, req)
+	}, codes.Aborted)
 	if err != nil {
 		return nil, "", fmt.Errorf("resuming actor %s/%s: %w", atespace, actorName, err)
 	}
@@ -585,18 +581,35 @@ func WorkerIP(actor *ateapipb.Actor) string {
 	return ""
 }
 
-// SuspendActor suspends the specified actor, triggering state checkpointing.
+// SuspendActor suspends the specified actor. When SuspendOptions is omitted,
+// Substrate defaults to DURABILITY_MODE_ASYNCHRONOUS (the actor transitions to
+// SUSPENDED immediately with a node-local snapshot while atelet uploads the
+// durable copy in the background; see workflow_suspend.go in Substrate).
 func (c *Client) SuspendActor(ctx context.Context, atespace, actorName string) error {
+	return c.suspendActor(ctx, atespace, actorName, nil)
+}
+
+// SuspendActorAndWaitForSnapshot suspends the specified actor with
+// DURABILITY_MODE_SYNCHRONOUS so the RPC blocks until atelet finishes uploading
+// a COMPLETED durable snapshot. Setup actors use this before CreateTag and
+// DeleteActor so the snapshot is guaranteed durable before teardown.
+func (c *Client) SuspendActorAndWaitForSnapshot(ctx context.Context, atespace, actorName string) error {
+	return c.suspendActor(ctx, atespace, actorName, &ateapipb.SuspendOptions{
+		Mode: ateapipb.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS,
+	})
+}
+
+func (c *Client) suspendActor(ctx context.Context, atespace, actorName string, opts *ateapipb.SuspendOptions) error {
 	req := &ateapipb.SuspendActorRequest{
 		Actor: &ateapipb.ObjectRef{
 			Atespace: atespace,
 			Name:     actorName,
 		},
+		Options: opts,
 	}
-	err := retryOnCodes(ctx, func() error {
-		_, err := c.control.SuspendActor(ctx, req)
-		return err
-	}, codes.Aborted, codes.Unavailable)
+	_, err := callWithRetry(ctx, func() (*ateapipb.SuspendActorResponse, error) {
+		return c.control.SuspendActor(ctx, req)
+	}, codes.Aborted)
 	if err != nil {
 		return fmt.Errorf("suspending actor %s/%s: %w", atespace, actorName, err)
 	}
@@ -611,13 +624,9 @@ func (c *Client) GetActor(ctx context.Context, atespace, actorName string) (*ate
 			Name:     actorName,
 		},
 	}
-	var actor *ateapipb.Actor
-	err := retryOnCodes(ctx, func() error {
-		var err error
-		actor, err = c.control.GetActor(ctx, req)
-		return err
-	}, codes.Unavailable)
-	return actor, err
+	return callWithRetry(ctx, func() (*ateapipb.Actor, error) {
+		return c.control.GetActor(ctx, req)
+	})
 }
 
 // ListActors returns every Actor in the given atespace, or in all atespaces
@@ -626,12 +635,9 @@ func (c *Client) ListActors(ctx context.Context, atespace string) ([]*ateapipb.A
 	var actors []*ateapipb.Actor
 	req := &ateapipb.ListActorsRequest{Atespace: atespace, Options: &ateapipb.ListOptions{}}
 	for {
-		var resp *ateapipb.ListActorsResponse
-		err := retryOnCodes(ctx, func() error {
-			var err error
-			resp, err = c.control.ListActors(ctx, req)
-			return err
-		}, codes.Unavailable)
+		resp, err := callWithRetry(ctx, func() (*ateapipb.ListActorsResponse, error) {
+			return c.control.ListActors(ctx, req)
+		})
 		if err != nil {
 			return nil, fmt.Errorf("listing actors in %q: %w", atespace, err)
 		}
@@ -643,6 +649,101 @@ func (c *Client) ListActors(ctx context.Context, atespace string) ([]*ateapipb.A
 	}
 }
 
+// egressPolicyName is the name Substrate requires for an actor's egress
+// policy. An actor has at most one.
+const egressPolicyName = "default"
+
+// GetActorEgressPolicy fetches the actor's egress policy. The error has code
+// NotFound when the actor has none.
+func (c *Client) GetActorEgressPolicy(ctx context.Context, atespace, actorName string) (*ateapipb.EgressPolicy, error) {
+	req := &ateapipb.GetActorEgressPolicyRequest{
+		Actor: &ateapipb.ObjectRef{
+			Atespace: atespace,
+			Name:     actorName,
+		},
+		Name: egressPolicyName,
+	}
+	return callWithRetry(ctx, func() (*ateapipb.EgressPolicy, error) {
+		return c.control.GetActorEgressPolicy(ctx, req)
+	})
+}
+
+// EnsureActorEgressPolicy creates the actor's egress policy with the given
+// rules if it does not already exist.
+func (c *Client) EnsureActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []*ateapipb.EgressRule) error {
+	req := &ateapipb.CreateActorEgressPolicyRequest{
+		Actor: &ateapipb.ObjectRef{
+			Atespace: atespace,
+			Name:     actorName,
+		},
+		EgressPolicy: &ateapipb.EgressPolicy{
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace: atespace,
+				Name:     egressPolicyName,
+			},
+			Rules: rules,
+		},
+	}
+	_, err := callWithRetry(ctx, func() (*ateapipb.EgressPolicy, error) {
+		return c.control.CreateActorEgressPolicy(ctx, req)
+	}, codes.Aborted)
+	if err != nil && status.Code(err) != codes.AlreadyExists {
+		return fmt.Errorf("creating egress policy of actor %s/%s: %w", atespace, actorName, err)
+	}
+	return nil
+}
+
+// ReplaceActorEgressPolicy makes rules the actor's egress policy, creating the
+// policy when the actor has none and updating it when its rules differ.
+func (c *Client) ReplaceActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []*ateapipb.EgressRule) error {
+	existing, err := c.GetActorEgressPolicy(ctx, atespace, actorName)
+	if status.Code(err) == codes.NotFound {
+		return c.EnsureActorEgressPolicy(ctx, atespace, actorName, rules)
+	}
+	if err != nil {
+		return fmt.Errorf("getting egress policy of actor %s/%s: %w", atespace, actorName, err)
+	}
+	if slices.EqualFunc(defaultEgressPorts(existing.GetRules()), defaultEgressPorts(rules), func(a, b *ateapipb.EgressRule) bool { return proto.Equal(a, b) }) {
+		return nil
+	}
+	req := &ateapipb.UpdateActorEgressPolicyRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: atespace, Name: actorName},
+		EgressPolicy: &ateapipb.EgressPolicy{
+			// uid and version are the update's preconditions.
+			Metadata: &ateapipb.ResourceMetadata{
+				Atespace: atespace,
+				Name:     egressPolicyName,
+				Uid:      existing.GetMetadata().GetUid(),
+				Version:  existing.GetMetadata().GetVersion(),
+			},
+			Rules: rules,
+		},
+	}
+	if _, err := callWithRetry(ctx, func() (*ateapipb.EgressPolicy, error) {
+		return c.control.UpdateActorEgressPolicy(ctx, req)
+	}); err != nil {
+		return fmt.Errorf("updating egress policy of actor %s/%s: %w", atespace, actorName, err)
+	}
+	return nil
+}
+
+// defaultEgressPorts fills in the ports ate-api-server defaults, so stored rules
+// compare equal to the rules they were created from.
+func defaultEgressPorts(rules []*ateapipb.EgressRule) []*ateapipb.EgressRule {
+	out := make([]*ateapipb.EgressRule, len(rules))
+	for i, r := range rules {
+		r = proto.Clone(r).(*ateapipb.EgressRule)
+		switch {
+		case r.GetHttp() != nil && r.Http.Ports == nil:
+			r.Http.Ports = &ateapipb.Ports{Numbers: []int32{80}}
+		case r.GetHttps() != nil && r.Https.Ports == nil:
+			r.Https.Ports = &ateapipb.Ports{Numbers: []int32{443}}
+		}
+		out[i] = r
+	}
+	return out
+}
+
 // DeleteActor deletes the specified actor from Substrate and blocks until the actor
 // is fully deleted.
 func (c *Client) DeleteActor(ctx context.Context, atespace, actorName string) error {
@@ -652,10 +753,9 @@ func (c *Client) DeleteActor(ctx context.Context, atespace, actorName string) er
 			Name:     actorName,
 		},
 	}
-	err := retryOnCodes(ctx, func() error {
-		_, err := c.control.DeleteActor(ctx, req)
-		return err
-	}, codes.Aborted, codes.Unavailable)
+	_, err := callWithRetry(ctx, func() (*ateapipb.Actor, error) {
+		return c.control.DeleteActor(ctx, req)
+	}, codes.Aborted)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil
@@ -704,12 +804,9 @@ func (c *Client) DeleteActor(ctx context.Context, atespace, actorName string) er
 
 // ListActorTemplates returns all ActorTemplates in the given atespace.
 func (c *Client) ListActorTemplates(ctx context.Context, atespace string) ([]*ateapipb.ActorTemplate, error) {
-	var resp *ateapipb.ListActorTemplatesResponse
-	err := retryOnCodes(ctx, func() error {
-		var err error
-		resp, err = c.control.ListActorTemplates(ctx, &ateapipb.ListActorTemplatesRequest{Atespace: atespace})
-		return err
-	}, codes.Unavailable)
+	resp, err := callWithRetry(ctx, func() (*ateapipb.ListActorTemplatesResponse, error) {
+		return c.control.ListActorTemplates(ctx, &ateapipb.ListActorTemplatesRequest{Atespace: atespace})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("listing actor templates in %s: %w", atespace, err)
 	}
@@ -727,86 +824,80 @@ func (c *Client) DeleteActorTemplate(ctx context.Context, atespace, templateName
 			Name:     templateName,
 		},
 	}
-	err := retryOnCodes(ctx, func() error {
-		_, err := c.control.DeleteActorTemplate(ctx, req)
-		return err
-	}, codes.Aborted, codes.Unavailable)
+	_, err := callWithRetry(ctx, func() (*ateapipb.ActorTemplate, error) {
+		return c.control.DeleteActorTemplate(ctx, req)
+	}, codes.Aborted)
 	if err != nil && status.Code(err) != codes.NotFound {
 		return fmt.Errorf("deleting actor template %s/%s: %w", atespace, templateName, err)
 	}
 	return nil
 }
 
-// EnsureActorEgressPolicy makes the actor's "default" egress policy hold
-// exactly rules, creating it if missing and replacing it only when its rules
-// differ. It reports whether it wrote the policy.
-func (c *Client) EnsureActorEgressPolicy(ctx context.Context, atespace, actorName string, rules []*ateapipb.EgressRule) (bool, error) {
-	actor := &ateapipb.ObjectRef{Atespace: atespace, Name: actorName}
-	rules = defaultEgressRules(rules)
-	var existing *ateapipb.EgressPolicy
-	err := retryOnCodes(ctx, func() error {
-		var err error
-		existing, err = c.control.GetActorEgressPolicy(ctx, &ateapipb.GetActorEgressPolicyRequest{Actor: actor, Name: egressPolicyName})
-		return err
-	}, codes.Unavailable)
-	if status.Code(err) == codes.NotFound {
-		policy := &ateapipb.EgressPolicy{
-			Metadata: &ateapipb.ResourceMetadata{Atespace: atespace, Name: egressPolicyName},
-			Rules:    rules,
-		}
-		err = retryOnCodes(ctx, func() error {
-			_, err := c.control.CreateActorEgressPolicy(ctx, &ateapipb.CreateActorEgressPolicyRequest{Actor: actor, EgressPolicy: policy})
-			return err
-		}, codes.Unavailable)
-		if err != nil {
-			return false, fmt.Errorf("creating egress policy for actor %s/%s: %w", atespace, actorName, err)
-		}
-		return true, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("getting egress policy for actor %s/%s: %w", atespace, actorName, err)
-	}
+// -----------------------------------------------------------------------------
+// Snapshot Tags
+// -----------------------------------------------------------------------------
 
-	if rulesEqual(existing.GetRules(), rules) {
-		return false, nil
-	}
-	policy := &ateapipb.EgressPolicy{
-		// uid and version are the update's preconditions.
-		Metadata: &ateapipb.ResourceMetadata{
-			Atespace: atespace,
-			Name:     egressPolicyName,
-			Uid:      existing.GetMetadata().GetUid(),
-			Version:  existing.GetMetadata().GetVersion(),
+// CreateTag creates an atespace-scoped Tag capturing the snapshot of a
+// suspended source actor. If a tag of the same name already exists from an
+// earlier incomplete attempt, callers should DeleteTag before retrying.
+func (c *Client) CreateTag(ctx context.Context, atespace, tagName, sourceActorName string) (*ateapipb.Tag, error) {
+	req := &ateapipb.CreateTagRequest{
+		Tag: &ateapipb.Tag{
+			Metadata:    &ateapipb.ResourceMetadata{Atespace: atespace, Name: tagName},
+			Scope:       ateapipb.TagScope_TAG_SCOPE_ATESPACE,
+			SourceActor: &ateapipb.ObjectRef{Atespace: atespace, Name: sourceActorName},
 		},
-		Rules: rules,
 	}
-	err = retryOnCodes(ctx, func() error {
-		_, err := c.control.UpdateActorEgressPolicy(ctx, &ateapipb.UpdateActorEgressPolicyRequest{Actor: actor, EgressPolicy: policy})
-		return err
-	}, codes.Unavailable)
+	tag, err := callWithRetry(ctx, func() (*ateapipb.Tag, error) {
+		return c.control.CreateTag(ctx, req)
+	}, codes.Aborted)
 	if err != nil {
-		return false, fmt.Errorf("updating egress policy for actor %s/%s: %w", atespace, actorName, err)
+		return nil, fmt.Errorf("creating tag %s/%s from actor %s: %w", atespace, tagName, sourceActorName, err)
 	}
-	return true, nil
+	return tag, nil
 }
 
-// defaultEgressRules mirrors ate-api-server's port defaults so a stored policy
-// compares equal to the rules it was created from.
-func defaultEgressRules(rules []*ateapipb.EgressRule) []*ateapipb.EgressRule {
-	out := make([]*ateapipb.EgressRule, len(rules))
-	for i, r := range rules {
-		r = proto.Clone(r).(*ateapipb.EgressRule)
-		switch {
-		case r.GetHttp() != nil && r.Http.Ports == nil:
-			r.Http.Ports = &ateapipb.Ports{Numbers: []int32{80}}
-		case r.GetHttps() != nil && r.Https.Ports == nil:
-			r.Https.Ports = &ateapipb.Ports{Numbers: []int32{443}}
+// GetTag fetches a Tag by atespace and name.
+func (c *Client) GetTag(ctx context.Context, atespace, tagName string) (*ateapipb.Tag, error) {
+	req := &ateapipb.GetTagRequest{
+		Tag: &ateapipb.ObjectRef{Atespace: atespace, Name: tagName},
+	}
+	return callWithRetry(ctx, func() (*ateapipb.Tag, error) {
+		return c.control.GetTag(ctx, req)
+	})
+}
+
+// ListTags returns every Tag in the given atespace, or in all atespaces when
+// atespace is empty.
+func (c *Client) ListTags(ctx context.Context, atespace string) ([]*ateapipb.Tag, error) {
+	var tags []*ateapipb.Tag
+	req := &ateapipb.ListTagsRequest{Atespace: atespace, Options: &ateapipb.ListOptions{}}
+	for {
+		resp, err := callWithRetry(ctx, func() (*ateapipb.ListTagsResponse, error) {
+			return c.control.ListTags(ctx, req)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("listing tags in %q: %w", atespace, err)
 		}
-		out[i] = r
+		tags = append(tags, resp.GetTags()...)
+		if resp.GetNextPageToken() == "" {
+			return tags, nil
+		}
+		req.Options.PageToken = resp.GetNextPageToken()
 	}
-	return out
 }
 
-func rulesEqual(a, b []*ateapipb.EgressRule) bool {
-	return slices.EqualFunc(a, b, func(x, y *ateapipb.EgressRule) bool { return proto.Equal(x, y) })
+// DeleteTag deletes a Tag and the external snapshot it owns. Deleting a missing
+// Tag is not an error.
+func (c *Client) DeleteTag(ctx context.Context, atespace, tagName string) error {
+	req := &ateapipb.DeleteTagRequest{
+		Tag: &ateapipb.ObjectRef{Atespace: atespace, Name: tagName},
+	}
+	_, err := callWithRetry(ctx, func() (*ateapipb.Tag, error) {
+		return c.control.DeleteTag(ctx, req)
+	}, codes.Aborted)
+	if err != nil && status.Code(err) != codes.NotFound {
+		return fmt.Errorf("deleting tag %s/%s: %w", atespace, tagName, err)
+	}
+	return nil
 }

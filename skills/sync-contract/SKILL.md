@@ -2,7 +2,7 @@
 name: sync-contract
 description: >
   End-of-change pass that brings AGENTS.md and skills/ back in step with the code.
-  Load after any code change, before declaring done; it is the last step of the Definition of done.
+  Load after any code change, before declaring done; it is the last step of "Done means" in AGENTS.md.
 ---
 
 # Sync the agent contract with the code
@@ -49,8 +49,7 @@ For each document you opened:
 Run this one-liner whenever `AGENTS.md` or `skills/` was touched:
 
 ```bash
-# Verify symlinks and that every skills/<name>/SKILL.md is indexed in AGENTS.md
-test -L CLAUDE.md && test -L GEMINI.md && \
+# Verify that every skills/<name>/SKILL.md is indexed in AGENTS.md
 for d in skills/*/; do
   s=$(basename "$d")
   test -f "$d/SKILL.md" && grep -q "\`/$s\`" AGENTS.md || echo "MISSING: $s"

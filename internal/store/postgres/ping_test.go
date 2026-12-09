@@ -28,7 +28,6 @@ import (
 	"github.com/google/ax/internal/controller"
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/substrate/substratetest"
-	"github.com/google/ax/pkg/apis/v1alpha1"
 )
 
 // tcpProxy forwards connections to target until it is closed.
@@ -96,7 +95,7 @@ func TestReadyzFailsWhenDatabaseUnreachable(t *testing.T) {
 	t.Cleanup(func() { _ = s.Close() })
 
 	sub := substratetest.NewServer(t)
-	srv := server.NewServer(s, controller.NewTaskReconciler(sub.Client(), "test-template", v1alpha1.DefaultSystemNamespace, ""), server.Options{
+	srv := server.NewServer(s, controller.NewTaskManager(sub.Client()), server.Options{
 		Locker:       s,
 		Ready:        s.Ping,
 		ReadyTimeout: 2 * time.Second,

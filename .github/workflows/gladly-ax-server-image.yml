@@ -1,12 +1,12 @@
 # Gladly fork only: never send this file upstream to google/ax.
-# Publishes docker.io/sagan/ax-server for the control-plane-images Kargo Warehouse in sagansystems/gladly-ax.
+# Publishes docker.io/sagan/ax-server for the control-plane-images Kargo Warehouse in sagansystems/gladly-ax, and docker.io/sagan/ax-runner-volume.
 name: Gladly ax-server image
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, 'gladly/**']
   push:
-    branches: [main]
+    branches: [main, 'gladly/**']
   workflow_dispatch: {}
 
 permissions:
@@ -29,11 +29,11 @@ jobs:
     name: build ax-server image
     runs-on: ubuntu-latest
     outputs:
-      # not the full image reference: GitHub drops an output containing a secret's value, and REGISTRY holds DOCKERHUB_USERNAME
+      # the full image reference contains a secret's value (the Docker Hub user), so Actions drops it as an output
       digest: ${{ steps.ko.outputs.digest }}
       tag: ${{ steps.ko.outputs.tag }}
     env:
-      PUSH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      PUSH: ${{ github.event_name != 'pull_request' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -98,10 +98,16 @@ jobs:
             exit 1
           fi
           ax_commit=$(git -C ax rev-parse HEAD)
+          # Kargo takes only ^[0-9a-f]{8}$ tags, so every other branch gets a prefix
+          ax_tag=${ax_commit:0:8}
+          if [[ "${GITHUB_REF}" != refs/heads/main ]]; then
+            prefix=${GITHUB_REF_NAME//[^A-Za-z0-9_.-]/-}
+            ax_tag="${prefix:0:119}-${ax_tag}"
+          fi
           {
             echo "SUBSTRATE_COMMIT=${substrate_commit}"
             echo "AX_COMMIT=${ax_commit}"
-            echo "AX_TAG=${ax_commit:0:8}"
+            echo "AX_TAG=${ax_tag}"
             echo "AX_CREATED=$(TZ=UTC git -C ax log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
           } >> "$GITHUB_ENV"
 
@@ -116,6 +122,39 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # before ax-server: a failed runner volume must leave no new ax-server tag for Kargo
+      - name: Build ax-runner
+        working-directory: ax
+        run: |
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" \
+              go build -trimpath -ldflags="-s -w" -o "bin/linux_${arch}/ax-runner" ./cmd/ax-runner
+          done
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build ax-runner-volume image
+        id: runner-volume
+        working-directory: ax
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          metadata=$(mktemp)
+          docker buildx build \
+            --platform "${PLATFORMS}" \
+            --file Dockerfile.runner-volume \
+            --tag "${REGISTRY}/ax-runner-volume:${AX_TAG}" \
+            --annotation "index:org.opencontainers.image.created=${AX_CREATED}" \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.revision=${AX_COMMIT}" \
+            --annotation "index:${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
+            --provenance=false \
+            --metadata-file "${metadata}" \
+            --output "type=image,push=${PUSH}" \
+            .
+          echo "digest=$(jq -r '."containerimage.digest"' "${metadata}")" >> "$GITHUB_OUTPUT"
 
       # Kargo's NewestBuild reads the created annotation first, and ko copies the base image's
       - name: Build ax-server image
@@ -134,10 +173,22 @@ jobs:
             --image-annotation="org.opencontainers.image.revision=${AX_COMMIT}" \
             --image-annotation="${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
             ./cmd/ax-server)
-          if [[ "${image}" == *@sha256:* ]]; then
-            echo "digest=${image##*@}" >> "$GITHUB_OUTPUT"
-          fi
+          echo "digest=${image##*@}" >> "$GITHUB_OUTPUT"
           echo "tag=${AX_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize images
+        env:
+          SERVER_DIGEST: ${{ steps.ko.outputs.digest }}
+          RUNNER_VOLUME_DIGEST: ${{ steps.runner-volume.outputs.digest }}
+        run: |
+          {
+            echo "### Images (pushed: ${PUSH})"
+            echo
+            echo "- \`${REGISTRY}/ax-server:${AX_TAG}@${SERVER_DIGEST}\`"
+            echo "- \`${REGISTRY}/ax-runner-volume:${AX_TAG}@${RUNNER_VOLUME_DIGEST}\`"
+            echo
+            echo "${SUBSTRATE_COMMIT_ANNOTATION}: \`${SUBSTRATE_COMMIT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # gladly-ax scripts/install-ax.sh finds the release whose notes name the ax-server digest the cluster runs
   cli:
@@ -147,7 +198,10 @@ jobs:
     permissions:
       contents: write
     env:
-      PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+      PUBLISH: ${{ github.event_name != 'pull_request' }}
+      # only main's CLI is the latest release; gladly/** integration branches publish prereleases
+      MAIN: ${{ github.ref == 'refs/heads/main' }}
+      PRERELEASE: ${{ github.ref != 'refs/heads/main' }}
       AX_TAG: ${{ needs.build.outputs.tag }}
       AX_SERVER_DIGEST: ${{ needs.build.outputs.digest }}
     steps:
@@ -178,15 +232,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          digest="${AX_SERVER_DIGEST}"
-          if [[ "${digest}" != sha256:* ]]; then
-            echo "::error::ko printed no digest for ax-server"
+          if [[ "${AX_SERVER_DIGEST}" != sha256:* ]]; then
+            echo "::error::no ax-server digest from the build job: '${AX_SERVER_DIGEST}'"
             exit 1
           fi
-          notes="ax CLI built from ${GITHUB_SHA}, for ax-server image docker.io/sagan/ax-server:${AX_TAG} (${digest})."
+          notes="ax CLI built from ${GITHUB_SHA}, for ax-server image ${REGISTRY}/ax-server:${AX_TAG} (${AX_SERVER_DIGEST})."
           gh release create "cli-${AX_TAG}" "${DIST}"/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --title "ax CLI ${AX_TAG}" \
             --notes "${notes}" \
-            --latest
+            --latest="${MAIN}" \
+            --prerelease="${PRERELEASE}"

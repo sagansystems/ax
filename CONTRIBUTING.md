@@ -20,7 +20,7 @@ This project follows [Google's Open Source Community Guidelines](https://opensou
 
 All submissions, including submissions by project members, require review. We use GitHub pull requests for this purpose. Consult [GitHub Help](https://help.github.com/articles/about-pull-requests/) for more information on using pull requests.
 
-Every pull request to `main` needs one approving review and a passing `build-and-test` check before it can be merged. A push after an approval needs a fresh approval.
+Every pull request to `main` needs one approving review and a passing `build-and-test` check before it can be merged. A push after an approval needs a fresh approval. These rules are enforced by the repository rulesets in [`.github/rulesets/`](.github/rulesets); see [docs/rulesets.md](docs/rulesets.md) for how to change them.
 
 When you start on an issue or pull request, assign yourself to it, so others know it is being worked on.
 
@@ -75,7 +75,7 @@ go test -v ./...
 
 ### Building the Images
 
-Cross-compile `ax-server` and `ax-task-runner` for `linux/amd64`, build their container images (with `podman` if available, otherwise `docker`), and push them to `$AX_IMAGE_REPO`:
+Cross-compile `ax-server` and `ax-runner` for `linux/amd64`, build their container images (with `podman` if available, otherwise `docker`), and push them to `$AX_IMAGE_REPO`:
 
 ```bash
 export AX_IMAGE_REPO=<your-registry>   # e.g. gcr.io/my-project
@@ -120,8 +120,8 @@ make deploy
    ```
 
 4. **Make changes and verify**:
+   - Run checks: `make verify`, and commit the files it updates (generated code, `go.mod`/`go.sum`, formatting)
    - Run tests: `make test`
-   - Ensure clean modules: `go mod tidy` and verify with `git diff --exit-code go.mod go.sum`
    - Build binaries: `make build`
 
 5. **Commit and open a PR**:

@@ -17,16 +17,21 @@ package server_test
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/ax/internal/controller"
+	"github.com/google/ax/internal/lock"
 	"github.com/google/ax/internal/server"
 	"github.com/google/ax/internal/store"
 	"github.com/google/ax/internal/store/memory"
@@ -37,11 +42,12 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestServerHealthzHTTP(t *testing.T) {
 	memStore := memory.NewStore()
-	srv := server.NewServer(memStore, newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(memStore, newTestTaskManager(substratetest.NewServer(t)))
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -65,7 +71,7 @@ func TestServerHealthzHTTP(t *testing.T) {
 
 func TestServerGRPC(t *testing.T) {
 	memStore := memory.NewStore()
-	srv := server.NewServer(memStore, newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(memStore, newTestTaskManager(substratetest.NewServer(t)))
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -97,11 +103,11 @@ func TestServerGRPC(t *testing.T) {
 
 	// 1. Create one resource of each kind through the typed RPCs. Metadata is left
 	// partially empty to exercise server-side defaulting.
-	if _, err := client.UpdateWorkspace(ctx, &v1alpha1.UpdateWorkspaceRequest{Workspace: &v1alpha1.Workspace{
+	if _, err := client.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: &v1alpha1.Workspace{
 		Metadata: &v1alpha1.ObjectMeta{Name: "grpc-ws"},
 		Spec:     &v1alpha1.WorkspaceSpec{},
 	}}); err != nil {
-		t.Fatalf("UpdateWorkspace failed: %v", err)
+		t.Fatalf("CreateWorkspace failed: %v", err)
 	}
 	if _, err := client.UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: &v1alpha1.Model{
 		Metadata: &v1alpha1.ObjectMeta{Name: "grpc-model"},
@@ -109,9 +115,19 @@ func TestServerGRPC(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("UpdateModel failed: %v", err)
 	}
+	if _, err := client.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: &v1alpha1.Gateway{
+		Metadata: &v1alpha1.ObjectMeta{Name: "grpc-gw"},
+		Spec:     &v1alpha1.GatewaySpec{},
+	}}); err != nil {
+		t.Fatalf("CreateGateway failed: %v", err)
+	}
 	if _, err := client.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "grpc-task"},
-		Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+		Spec: &v1alpha1.TaskSpec{
+			Profile:   &v1alpha1.Profile{Image: "alpine"},
+			Workspace: &v1alpha1.WorkspaceRef{Name: "grpc-ws"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "grpc-gw"},
+		},
 	}}); err != nil {
 		t.Fatalf("CreateTask failed: %v", err)
 	}
@@ -136,6 +152,12 @@ func TestServerGRPC(t *testing.T) {
 	if task.Metadata.CreateTime == nil {
 		t.Errorf("expected creation timestamp to be populated on applied task")
 	}
+	if task.Metadata.Uid == "" {
+		t.Errorf("expected server-assigned uid to be populated on applied task")
+	}
+	if task.Spec.SessionId != task.Metadata.Uid {
+		t.Errorf("expected session_id to default to metadata.uid (%q), got %q", task.Metadata.Uid, task.Spec.SessionId)
+	}
 
 	listTasksResp, err := client.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default"})
 	if err != nil {
@@ -149,7 +171,7 @@ func TestServerGRPC(t *testing.T) {
 	}
 
 	// Test that Task is immutable
-	task.Spec.Image = "ghcr.io/test/updated-image"
+	task.Spec.Profile = &v1alpha1.Profile{Image: "ghcr.io/test/updated-image"}
 	_, err = client.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: task})
 	if err == nil {
 		t.Fatalf("expected CreateTask to fail on existing task because tasks are immutable")
@@ -163,16 +185,16 @@ func TestServerGRPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SuspendTask failed: %v", err)
 	}
-	if suspTask.Status.Phase != "Suspended" {
-		t.Errorf("expected task phase to be 'Suspended', got %q", suspTask.Status.Phase)
+	if suspTask.Status.State != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("expected task state to be SUSPENDED, got %v", suspTask.Status.State)
 	}
 
 	resTask, err := client.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Atespace: "default", Name: "grpc-task"})
 	if err != nil {
 		t.Fatalf("ResumeTask failed: %v", err)
 	}
-	if resTask.Status.Phase != "Running" {
-		t.Errorf("expected task phase to be 'Running', got %q", resTask.Status.Phase)
+	if resTask.Status.State != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Errorf("expected task state to be RUNNING, got %v", resTask.Status.State)
 	}
 
 	// 5. Workspaces
@@ -192,6 +214,23 @@ func TestServerGRPC(t *testing.T) {
 		t.Fatalf("expected 1 workspace in list, got %d", len(listWorkspacesResp.Workspaces))
 	}
 
+	// 6. Gateways
+	gw, err := client.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Atespace: "default", Name: "grpc-gw"})
+	if err != nil {
+		t.Fatalf("GetGateway failed: %v", err)
+	}
+	if gw.Metadata.Name != "grpc-gw" {
+		t.Errorf("expected gateway 'grpc-gw', got %s", gw.Metadata.Name)
+	}
+
+	listGatewaysResp, err := client.ListGateways(ctx, &v1alpha1.ListGatewaysRequest{Atespace: "default"})
+	if err != nil {
+		t.Fatalf("ListGateways failed: %v", err)
+	}
+	if len(listGatewaysResp.Gateways) != 1 {
+		t.Fatalf("expected 1 gateway in list, got %d", len(listGatewaysResp.Gateways))
+	}
+
 	// 7. Models
 	model, err := client.GetModel(ctx, &v1alpha1.GetModelRequest{Atespace: "default", Name: "grpc-model"})
 	if err != nil {
@@ -209,7 +248,19 @@ func TestServerGRPC(t *testing.T) {
 		t.Fatalf("expected 1 model in list, got %d", len(listModelsResp.Models))
 	}
 
-	// 8. Delete operations
+	// 8. Delete operations. A workspace or gateway cannot be deleted while a
+	// task binds it, wherever that task is among the atespace's tasks.
+	for i := range 1000 {
+		if err := memStore.SaveTask(ctx, &v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: fmt.Sprintf("a%04d", i), Atespace: "default"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Atespace: "default", Name: "grpc-ws"}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("expected FailedPrecondition deleting a workspace that a task binds, got %v", err)
+	}
+	if _, err := client.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Atespace: "default", Name: "grpc-gw"}); status.Code(err) != codes.FailedPrecondition {
+		t.Errorf("expected FailedPrecondition deleting a gateway that a task binds, got %v", err)
+	}
 	if _, err := client.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Atespace: "default", Name: "grpc-task"}); err != nil {
 		t.Fatalf("DeleteTask failed: %v", err)
 	}
@@ -219,8 +270,20 @@ func TestServerGRPC(t *testing.T) {
 	if _, err := client.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Atespace: "default", Name: "grpc-ws"}); err != nil {
 		t.Fatalf("DeleteWorkspace failed: %v", err)
 	}
+	if _, err := client.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Atespace: "default", Name: "no-such-workspace"}); status.Code(err) != codes.NotFound {
+		t.Errorf("expected NotFound deleting a missing workspace, got %v", err)
+	}
+	if _, err := client.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Atespace: "default", Name: "grpc-gw"}); err != nil {
+		t.Fatalf("DeleteGateway failed: %v", err)
+	}
+	if _, err := client.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Atespace: "default", Name: "no-such-gateway"}); status.Code(err) != codes.NotFound {
+		t.Errorf("expected NotFound deleting a missing gateway, got %v", err)
+	}
 	if _, err := client.DeleteModel(ctx, &v1alpha1.DeleteModelRequest{Atespace: "default", Name: "grpc-model"}); err != nil {
 		t.Fatalf("DeleteModel failed: %v", err)
+	}
+	if _, err := client.DeleteModel(ctx, &v1alpha1.DeleteModelRequest{Atespace: "default", Name: "no-such-model"}); status.Code(err) != codes.NotFound {
+		t.Errorf("expected NotFound deleting a missing model, got %v", err)
 	}
 
 	// Check 404 after delete
@@ -230,11 +293,114 @@ func TestServerGRPC(t *testing.T) {
 	}
 }
 
+// TestServer_ListPagination pages through every kind with page tokens, then
+// checks the page size and page token rules, which the kinds share, on models.
+func TestServer_ListPagination(t *testing.T) {
+	st := memory.NewStore()
+	srv := server.NewServer(st, newTestTaskManager(substratetest.NewServer(t)))
+	ctx := context.Background()
+
+	for _, name := range []string{"a", "b", "c", "d"} {
+		meta := &v1alpha1.ObjectMeta{Name: name, Atespace: "default"}
+		if err := st.SaveTask(ctx, &v1alpha1.Task{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveWorkspace(ctx, &v1alpha1.Workspace{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveGateway(ctx, &v1alpha1.Gateway{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SaveModel(ctx, &v1alpha1.Model{Metadata: meta}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Each list returns the names on one page, and the next page token.
+	lists := []struct {
+		kind string
+		list func(pageSize int32, pageToken string) ([]string, string, error)
+	}{
+		{kind: "tasks", list: func(pageSize int32, pageToken string) ([]string, string, error) {
+			resp, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default", PageSize: pageSize, PageToken: pageToken})
+			return resourceNames(resp.GetTasks()), resp.GetNextPageToken(), err
+		}},
+		{kind: "workspaces", list: func(pageSize int32, pageToken string) ([]string, string, error) {
+			resp, err := srv.ListWorkspaces(ctx, &v1alpha1.ListWorkspacesRequest{Atespace: "default", PageSize: pageSize, PageToken: pageToken})
+			return resourceNames(resp.GetWorkspaces()), resp.GetNextPageToken(), err
+		}},
+		{kind: "gateways", list: func(pageSize int32, pageToken string) ([]string, string, error) {
+			resp, err := srv.ListGateways(ctx, &v1alpha1.ListGatewaysRequest{Atespace: "default", PageSize: pageSize, PageToken: pageToken})
+			return resourceNames(resp.GetGateways()), resp.GetNextPageToken(), err
+		}},
+		{kind: "models", list: func(pageSize int32, pageToken string) ([]string, string, error) {
+			resp, err := srv.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: "default", PageSize: pageSize, PageToken: pageToken})
+			return resourceNames(resp.GetModels()), resp.GetNextPageToken(), err
+		}},
+	}
+	for _, tc := range lists {
+		t.Run(tc.kind, func(t *testing.T) {
+			first, pageToken, err := tc.list(2, "")
+			if err != nil || !slices.Equal(first, []string{"a", "b"}) || pageToken == "" {
+				t.Fatalf("first page = (%v, %q, %v), want [a b] and a next page token", first, pageToken, err)
+			}
+			last, pageToken, err := tc.list(2, pageToken)
+			if err != nil || !slices.Equal(last, []string{"c", "d"}) || pageToken != "" {
+				t.Fatalf("last page = (%v, %q, %v), want [c d] and no next page token", last, pageToken, err)
+			}
+			if _, _, err := tc.list(-1, ""); status.Code(err) != codes.InvalidArgument {
+				t.Fatalf("negative page size: err = %v, want InvalidArgument", err)
+			}
+		})
+	}
+
+	// One model more than the largest page.
+	for i := range 1001 {
+		if err := st.SaveModel(ctx, &v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: fmt.Sprintf("m%04d", i), Atespace: "big"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := srv.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: "big"})
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	tests := []struct {
+		name      string
+		atespace  string
+		pageSize  int32
+		pageToken string
+		want      int
+		wantCode  codes.Code
+	}{
+		{name: "default page size", atespace: "big", want: 50},
+		{name: "page size above the maximum", atespace: "big", pageSize: 5000, want: 1000},
+		{name: "malformed page token", pageToken: "not a token", wantCode: codes.InvalidArgument},
+		{name: "page token of another atespace", atespace: "default", pageToken: first.GetNextPageToken(), wantCode: codes.InvalidArgument},
+		{name: "page token with a negative offset", atespace: "big", pageToken: base64.RawURLEncoding.EncodeToString([]byte(`{"atespace":"big","offset":-1}`)), wantCode: codes.InvalidArgument},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := srv.ListModels(ctx, &v1alpha1.ListModelsRequest{Atespace: tc.atespace, PageSize: tc.pageSize, PageToken: tc.pageToken})
+			if status.Code(err) != tc.wantCode || len(resp.GetModels()) != tc.want {
+				t.Fatalf("ListModels = (%d models, %v), want (%d models, %v)", len(resp.GetModels()), err, tc.want, tc.wantCode)
+			}
+		})
+	}
+}
+
+// resourceNames returns the names of resources, in order.
+func resourceNames[T interface{ GetMetadata() *v1alpha1.ObjectMeta }](resources []T) []string {
+	var names []string
+	for _, r := range resources {
+		names = append(names, r.GetMetadata().GetName())
+	}
+	return names
+}
+
 // Names and atespaces become Substrate resource names, which must be RFC 1123
 // labels. The server rejects them up front instead of failing during Substrate
 // actor creation.
 func TestCreate_RejectsInvalidNames(t *testing.T) {
-	srv := server.NewServer(memory.NewStore(), newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(substratetest.NewServer(t)))
 	ctx := context.Background()
 
 	for _, meta := range []*v1alpha1.ObjectMeta{
@@ -243,11 +409,17 @@ func TestCreate_RejectsInvalidNames(t *testing.T) {
 		{Name: ""},
 		{Name: "ok", Atespace: "Not-Lowercase"},
 	} {
-		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: meta}}); status.Code(err) != codes.InvalidArgument {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: meta, Spec: &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}}}}); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("CreateTask(%v): got %v, want InvalidArgument", meta, err)
 		}
-		if _, err := srv.UpdateWorkspace(ctx, &v1alpha1.UpdateWorkspaceRequest{Workspace: &v1alpha1.Workspace{Metadata: meta}}); status.Code(err) != codes.InvalidArgument {
-			t.Errorf("UpdateWorkspace(%v): got %v, want InvalidArgument", meta, err)
+		if _, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: &v1alpha1.Workspace{Metadata: meta}}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("CreateWorkspace(%v): got %v, want InvalidArgument", meta, err)
+		}
+		if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: &v1alpha1.Gateway{Metadata: meta}}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("CreateGateway(%v): got %v, want InvalidArgument", meta, err)
+		}
+		if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: &v1alpha1.Gateway{Metadata: meta}}); status.Code(err) != codes.InvalidArgument {
+			t.Errorf("UpdateGateway(%v): got %v, want InvalidArgument", meta, err)
 		}
 		if _, err := srv.UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: &v1alpha1.Model{Metadata: meta}}); status.Code(err) != codes.InvalidArgument {
 			t.Errorf("UpdateModel(%v): got %v, want InvalidArgument", meta, err)
@@ -261,11 +433,14 @@ func TestCreate_RejectsInvalidNames(t *testing.T) {
 
 	// Valid names still go through, with and without an explicit atespace.
 	good := &v1alpha1.ObjectMeta{Name: "task-with-caps", Atespace: "team-a"}
-	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: good}}); err != nil {
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: good, Spec: &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}}}}); err != nil {
 		t.Errorf("CreateTask(%v): %v", good, err)
 	}
-	if _, err := srv.UpdateWorkspace(ctx, &v1alpha1.UpdateWorkspaceRequest{Workspace: &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "ws-1"}}}); err != nil {
-		t.Errorf("UpdateWorkspace: %v", err)
+	if _, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "ws-1"}}}); err != nil {
+		t.Errorf("CreateWorkspace: %v", err)
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: &v1alpha1.Gateway{Metadata: &v1alpha1.ObjectMeta{Name: "gw-1"}}}); err != nil {
+		t.Errorf("CreateGateway: %v", err)
 	}
 	if _, err := srv.UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: &v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: "gemini"}}}); err != nil {
 		t.Errorf("UpdateModel: %v", err)
@@ -273,7 +448,7 @@ func TestCreate_RejectsInvalidNames(t *testing.T) {
 }
 
 func TestCreateTask_ValidatesWorkspaceBinding(t *testing.T) {
-	srv := server.NewServer(memory.NewStore(), newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(substratetest.NewServer(t)))
 	ctx := context.Background()
 
 	_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
@@ -286,14 +461,15 @@ func TestCreateTask_ValidatesWorkspaceBinding(t *testing.T) {
 		t.Fatalf("expected InvalidArgument for a nameless workspace binding, got %v", err)
 	}
 
-	if _, err := srv.UpdateWorkspace(ctx, &v1alpha1.UpdateWorkspaceRequest{Workspace: &v1alpha1.Workspace{
+	if _, err := srv.CreateWorkspace(ctx, &v1alpha1.CreateWorkspaceRequest{Workspace: &v1alpha1.Workspace{
 		Metadata: &v1alpha1.ObjectMeta{Name: "a"},
 	}}); err != nil {
-		t.Fatalf("UpdateWorkspace: %v", err)
+		t.Fatalf("CreateWorkspace: %v", err)
 	}
 	_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "good"},
 		Spec: &v1alpha1.TaskSpec{
+			Profile:   &v1alpha1.Profile{Image: "alpine"},
 			Workspace: &v1alpha1.WorkspaceRef{Name: "a"},
 		},
 	}})
@@ -348,11 +524,12 @@ func TestCreateTask_RequiresBoundWorkspace(t *testing.T) {
 				}
 			}
 			sub := substratetest.NewServer(t)
-			srv := server.NewServer(st, newTestReconciler(sub))
+			rec := newTestTaskManager(sub)
+			srv := server.NewServer(st, rec)
 
 			task := &v1alpha1.Task{
 				Metadata: &v1alpha1.ObjectMeta{Atespace: tc.taskAtespace, Name: "task"},
-				Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 			}
 			if tc.binding != "" {
 				task.Spec.Workspace = &v1alpha1.WorkspaceRef{Name: tc.binding}
@@ -384,33 +561,799 @@ func TestCreateTask_RequiresBoundWorkspace(t *testing.T) {
 				t.Fatal("accepted task has no actor")
 			}
 			ref := actor.GetActorTemplate()
-			tmpl, ok := sub.Template(ref.GetAtespace(), ref.GetName())
-			if !ok {
+			if _, ok := sub.Template(ref.GetAtespace(), ref.GetName()); !ok {
 				t.Fatalf("actor template %v not found", ref)
-			}
-			var gotWorkspace bool
-			for _, env := range tmpl.GetContainers()[0].GetEnv() {
-				if env.GetName() == "AX_WORKSPACE_YAML" {
-					gotWorkspace = true
-				}
-			}
-			if gotWorkspace != tc.wantWorkspace {
-				t.Errorf("template has AX_WORKSPACE_YAML = %v, want %v", gotWorkspace, tc.wantWorkspace)
 			}
 		})
 	}
 }
 
-func TestServer_DirectReconcilerLifecycle(t *testing.T) {
+type failGetGatewayStore struct {
+	store.Store
+	err error
+}
+
+func (f *failGetGatewayStore) GetGateway(context.Context, string, string) (*v1alpha1.Gateway, error) {
+	return nil, f.err
+}
+
+type failListTasksStore struct {
+	store.Store
+	err error
+}
+
+func (f *failListTasksStore) ListTasks(context.Context, string, int64, int64) ([]*v1alpha1.Task, error) {
+	return nil, f.err
+}
+
+func (f *failListTasksStore) ListTaskNamesByWorkspace(context.Context, string, string, int64) ([]string, error) {
+	return nil, f.err
+}
+
+func (f *failListTasksStore) ListTaskNamesByGateway(context.Context, string, string, int64) ([]string, error) {
+	return nil, f.err
+}
+
+type failGetModelStore struct {
+	store.Store
+	err error
+}
+
+func (f *failGetModelStore) GetModel(context.Context, string, string) (*v1alpha1.Model, error) {
+	return nil, f.err
+}
+
+// UpdateModel must not treat a store error as a missing model, which would
+// give an existing model a new uid and createTime.
+func TestUpdateModel_StoreError(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.NewStore()
+	model := func() *v1alpha1.Model {
+		return &v1alpha1.Model{
+			Metadata: &v1alpha1.ObjectMeta{Name: "m"},
+			Spec:     &v1alpha1.ModelSpec{Provider: "google", Model: "gemini-3.8-flash"},
+		}
+	}
+	created, err := server.NewServer(mem, newTestTaskManager(substratetest.NewServer(t))).UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: model()})
+	if err != nil {
+		t.Fatalf("UpdateModel: %v", err)
+	}
+
+	srv := server.NewServer(&failGetModelStore{Store: mem, err: errors.New("store unavailable")}, newTestTaskManager(substratetest.NewServer(t)))
+	if _, err := srv.UpdateModel(ctx, &v1alpha1.UpdateModelRequest{Model: model()}); status.Code(err) != codes.Internal {
+		t.Fatalf("UpdateModel with failing store = %v, want Internal", err)
+	}
+	stored, err := mem.GetModel(ctx, "default", "m")
+	if err != nil {
+		t.Fatalf("GetModel: %v", err)
+	}
+	if stored.GetMetadata().GetUid() != created.GetMetadata().GetUid() {
+		t.Errorf("uid = %q, want %q", stored.GetMetadata().GetUid(), created.GetMetadata().GetUid())
+	}
+}
+
+// A task gets its Gateway's rules when it is created, so CreateTask must not
+// save or provision a task whose Gateway does not exist.
+func TestCreateTask_RequiresBoundGateway(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		taskAtespace string
+		gwAtespace   string // atespace that has the "gw" Gateway; empty if none does
+		getErr       error
+		wantCode     codes.Code
+		wantMsg      string
+	}{
+		{name: "missing", wantCode: codes.FailedPrecondition, wantMsg: `gateway "gw" not found in atespace "default"`},
+		{name: "store error", getErr: errors.New("store unavailable"), wantCode: codes.Internal, wantMsg: `getting gateway "gw": store unavailable`},
+		{name: "present", taskAtespace: "team-a", gwAtespace: "team-a", wantCode: codes.OK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mem := memory.NewStore()
+			var st store.Store = mem
+			if tc.getErr != nil {
+				st = &failGetGatewayStore{Store: mem, err: tc.getErr}
+			}
+			const credentialURI = "ate-secret://k8s.io/default/default/token/value"
+			if tc.gwAtespace != "" {
+				if err := mem.SaveGateway(ctx, &v1alpha1.Gateway{
+					Metadata: &v1alpha1.ObjectMeta{Atespace: tc.gwAtespace, Name: "gw"},
+					Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{Https: &ateapipb.HttpsRule{
+						Hostnames: []string{"api.example.com"},
+						Effects: &ateapipb.HttpRuleEffects{ReplaceHeaders: []*ateapipb.CredentialHeader{{
+							Header:        "Authorization",
+							CredentialUri: credentialURI,
+						}}},
+					}}}},
+				}); err != nil {
+					t.Fatalf("SaveGateway: %v", err)
+				}
+			}
+			sub := substratetest.NewServer(t)
+			rec := newTestTaskManager(sub)
+			srv := server.NewServer(st, rec)
+
+			_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Atespace: tc.taskAtespace, Name: "task"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+			}})
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("CreateTask: got %v, want %v", err, tc.wantCode)
+			}
+			if !strings.Contains(status.Convert(err).Message(), tc.wantMsg) {
+				t.Errorf("CreateTask error = %q, want it to contain %q", status.Convert(err).Message(), tc.wantMsg)
+			}
+
+			atespace := cmp.Or(tc.taskAtespace, "default")
+			_, getErr := mem.GetTask(ctx, atespace, "task")
+			actor, hasActor := sub.Actor(atespace, "task")
+			if tc.wantCode != codes.OK {
+				if !errors.Is(getErr, store.ErrNotFound) {
+					t.Errorf("stored task after rejection: got %v, want ErrNotFound", getErr)
+				}
+				if hasActor {
+					t.Errorf("rejected task has actor %v, want none", actor)
+				}
+				return
+			}
+			if getErr != nil {
+				t.Fatalf("stored task: %v", getErr)
+			}
+			policy, _ := sub.EgressPolicy(atespace, "task")
+			if rules := policy.GetRules(); len(rules) != 1 || rules[0].GetHttps().GetEffects().GetReplaceHeaders()[0].GetCredentialUri() != credentialURI {
+				t.Errorf("actor's rules = %v, want the gateway's", rules)
+			}
+			// The credential URI must not be passed into the sandbox.
+			ref := actor.GetActorTemplate()
+			tmpl, ok := sub.Template(ref.GetAtespace(), ref.GetName())
+			if !ok {
+				t.Fatalf("actor template %v not found", ref)
+			}
+			for _, env := range tmpl.GetContainers()[0].GetEnv() {
+				if strings.Contains(env.GetValue(), credentialURI) {
+					t.Errorf("%s holds the gateway's credential URI", env.GetName())
+				}
+			}
+		})
+	}
+}
+
+// A task gets its gateway's rules before it can run. If Substrate refuses
+// them, the task is not created.
+func TestServer_CreateTaskReportsRefusedGatewayRules(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
 	sub := substratetest.NewServer(t)
-	srv := server.NewServer(memory.NewStore(), newTestReconciler(sub))
+	srv := server.NewServer(mem, newTestTaskManager(sub))
+	saveGateway := func(hostname string) {
+		t.Helper()
+		if err := mem.SaveGateway(ctx, &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}); err != nil {
+			t.Fatalf("SaveGateway: %v", err)
+		}
+	}
+
+	const substrateMsg = `egress_policy.rules[0].https.hostnames[0]: Invalid value: "a.example.com": refused`
+	refused := substratetest.Errors{CreateEgressPolicy: status.Error(codes.InvalidArgument, substrateMsg)}
+	sub.SetErrors(refused)
+	saveGateway("a.example.com")
+	create := &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+	}}
+	_, err := srv.CreateTask(ctx, create)
+	if msg := status.Convert(err).Message(); !strings.Contains(msg, `binding gateway "gw"`) || !strings.Contains(msg, substrateMsg) {
+		t.Fatalf("CreateTask error = %v, want it to name the gateway and carry Substrate's message", err)
+	}
+
+	// Once Substrate accepts the rules, the task is created with them.
+	sub.SetErrors(substratetest.Errors{})
+	if _, err := srv.CreateTask(ctx, create); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+}
+
+func TestServer_UpdateGatewayAppliesToRunningTasks(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	srv := server.NewServer(mem, tm)
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	hostname := func(task string) string {
+		t.Helper()
+		policy, ok := sub.EgressPolicy("default", task)
+		if !ok {
+			return ""
+		}
+		return policy.GetRules()[0].GetHttps().GetHostnames()[0]
+	}
+	update := func(hostname string) error {
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway(hostname)})
+		return err
+	}
+
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	for _, name := range []string{"running-1", "running-2", "suspended", "unbound"} {
+		spec := &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}}
+		if name != "unbound" {
+			spec.Gateway = &v1alpha1.GatewayRef{Name: "gw"}
+		}
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: name}, Spec: spec}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+	}
+	for _, name := range []string{"running-1", "running-2", "unbound"} {
+		if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: name}); err != nil {
+			t.Fatalf("ResumeTask(%s): %v", name, err)
+		}
+	}
+
+	if err := update("b.example.com"); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	// A suspended task gets the rules too: the atenet router can resume it
+	// without going through ResumeTask.
+	for task, want := range map[string]string{"running-1": "b.example.com", "running-2": "b.example.com", "suspended": "b.example.com", "unbound": ""} {
+		if got := hostname(task); got != want {
+			t.Errorf("after UpdateGateway, %s allows %q, want %q", task, got, want)
+		}
+	}
+
+	// One actor's update fails: the gateway is saved, the others get it, and
+	// applying it again retries.
+	sub.SetOnUpdateEgressPolicy(func(_, actor string) error {
+		if actor == "running-1" {
+			return status.Error(codes.FailedPrecondition, "refused")
+		}
+		return nil
+	})
+	err := update("c.example.com")
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, `task "running-1"`) || strings.Contains(msg, "running-2") {
+		t.Fatalf("UpdateGateway with running-1 refusing = %v, want Unavailable naming only running-1", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "c.example.com" {
+		t.Errorf("stored gateway = %v, want it saved with c.example.com", gw)
+	}
+	if got1, got2 := hostname("running-1"), hostname("running-2"); got1 != "b.example.com" || got2 != "c.example.com" {
+		t.Errorf("after a partial failure running-1 allows %q and running-2 %q, want b.example.com and c.example.com", got1, got2)
+	}
+	sub.SetOnUpdateEgressPolicy(nil)
+	if err := update("c.example.com"); err != nil {
+		t.Fatalf("UpdateGateway retry: %v", err)
+	}
+	if got := hostname("running-1"); got != "c.example.com" {
+		t.Errorf("after the retry running-1 allows %q, want c.example.com", got)
+	}
+
+	// Agent Substrate refuses the rules for one task: the gateway keeps its
+	// previous rules, and so does every task, including one that took them.
+	sub.SetOnUpdateEgressPolicy(func(_, actor string) error {
+		if actor == "running-2" {
+			return status.Error(codes.InvalidArgument, "egress_policy.rules[0]: refused")
+		}
+		return nil
+	})
+	err = update("d.example.com")
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.InvalidArgument || !strings.Contains(msg, "not changed") || !strings.Contains(msg, "egress_policy.rules[0]: refused") {
+		t.Fatalf("UpdateGateway with refused rules = %v, want InvalidArgument saying the gateway was not changed", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "c.example.com" {
+		t.Errorf("stored gateway after a refusal = %v, want c.example.com", gw)
+	}
+	for _, task := range []string{"running-1", "running-2", "suspended"} {
+		if got := hostname(task); got != "c.example.com" {
+			t.Errorf("after a refusal %s allows %q, want c.example.com", task, got)
+		}
+	}
+}
+
+// UpdateGateway lists the bound tasks before it locks each one. A task rebound
+// to another Gateway in between keeps its rules.
+func TestServer_UpdateGatewaySkipsTaskReboundAfterListing(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	locker := &hookLocker{Locker: lock.NewMemoryLocker()}
+	srv := server.NewServer(mem, tm, server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task"}); err != nil {
+		t.Fatalf("ResumeTask: %v", err)
+	}
+
+	locker.beforeLock = func(kind, name string) error {
+		if kind != "task" || name != "task" {
+			return nil
+		}
+		task, err := mem.GetTask(ctx, "default", "task")
+		if err != nil {
+			return err
+		}
+		task.Spec.Gateway = &v1alpha1.GatewayRef{Name: "other"}
+		return mem.SaveTask(ctx, task)
+	}
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	policy, _ := sub.EgressPolicy("default", "task")
+	if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != "a.example.com" {
+		t.Errorf("rebound task allows %q, want a.example.com (unchanged)", got)
+	}
+}
+
+// A Gateway updated while a task binding it is created, after CreateTask read
+// it, reaches the task: the update did not list the unsaved task.
+func TestServer_CreateTaskAppliesGatewayUpdatedDuringCreate(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	locker := &hookLocker{Locker: lock.NewMemoryLocker()}
+	srv := server.NewServer(mem, newTestTaskManager(sub), server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	locker.beforeRLock = func(kind string) error {
+		if kind != "gateway" {
+			return nil
+		}
+		locker.beforeRLock = nil
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+		return err
+	}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	policy, _ := sub.EgressPolicy("default", "task")
+	if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != "b.example.com" {
+		t.Errorf("task created during a gateway update allows %q, want b.example.com", got)
+	}
+}
+
+// ctxSaveGatewayStore fails SaveGateway once ctx is done, as PostgreSQL does.
+type ctxSaveGatewayStore struct{ store.Store }
+
+func (s ctxSaveGatewayStore) SaveGateway(ctx context.Context, gw *v1alpha1.Gateway) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return s.Store.SaveGateway(ctx, gw)
+}
+
+// A refused update is undone even when the request's deadline passes while
+// another task's lock is awaited.
+func TestServer_UpdateGatewayUndoesRefusalAfterDeadline(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	locker := lock.NewMemoryLocker()
+	srv := server.NewServer(ctxSaveGatewayStore{mem}, newTestTaskManager(sub), server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	for _, name := range []string{"refusing", "locked"} {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+	}
+	unlock, err := locker.Lock(ctx, "task", "default", "locked")
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer unlock()
+	sub.SetOnUpdateEgressPolicy(func(_, _ string) error { return status.Error(codes.InvalidArgument, "refused") })
+
+	reqCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, err := srv.UpdateGateway(reqCtx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("UpdateGateway with refused rules = %v, want InvalidArgument", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "a.example.com" {
+		t.Errorf("stored gateway after a refusal past the deadline = %v, want a.example.com", gw)
+	}
+}
+
+// stallGetTaskStore blocks GetTask, once stall is set, until release is closed,
+// and reports each task it blocks on started.
+type stallGetTaskStore struct {
+	store.Store
+	stall   atomic.Bool
+	started chan string
+	release chan struct{}
+}
+
+func (s *stallGetTaskStore) GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error) {
+	if s.stall.Load() {
+		s.started <- name
+		<-s.release
+	}
+	return s.Store.GetTask(ctx, atespace, name)
+}
+
+// signalLocker reports on locked the name of every task lock it acquires.
+type signalLocker struct {
+	lock.Locker
+	locked chan string
+}
+
+func (l *signalLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	unlock, err := l.Locker.Lock(ctx, kind, atespace, name)
+	if err == nil && kind == "task" {
+		l.locked <- name
+	}
+	return unlock, err
+}
+
+// A task waiting behind stalled updates for a free slot gives up its lock
+// within the per-task budget, so its own lifecycle calls are not blocked.
+func TestServer_UpdateGatewayReleasesLockWaitingForSlot(t *testing.T) {
+	ctx := context.Background()
+	st := &stallGetTaskStore{Store: memory.NewStore(), started: make(chan string, 16), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseStalled := func() {
+		releaseOnce.Do(func() {
+			st.stall.Store(false)
+			close(st.release)
+		})
+	}
+	t.Cleanup(releaseStalled)
+	sub := substratetest.NewServer(t)
+	locker := &signalLocker{Locker: lock.NewMemoryLocker(), locked: make(chan string, 64)}
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{Locker: locker, GatewayTaskLockTimeout: 300 * time.Millisecond})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	tasks := map[string]bool{}
+	for i := range 9 {
+		name := fmt.Sprintf("task-%d", i)
+		tasks[name] = true
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+	}
+
+	for len(locker.locked) > 0 {
+		<-locker.locked
+	}
+	st.stall.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+		done <- err
+	}()
+	for range 8 {
+		select {
+		case name := <-st.started:
+			delete(tasks, name)
+		case <-time.After(5 * time.Second):
+			t.Fatal("fewer than 8 tasks reached the store")
+		}
+	}
+	var waiting string
+	for name := range tasks {
+		waiting = name
+	}
+	// Wait until UpdateGateway has taken the waiting task's lock; it may
+	// already have released it again.
+	for name := ""; name != waiting; {
+		select {
+		case name = <-locker.locked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("UpdateGateway never locked %s", waiting)
+		}
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	unlock, err := locker.Locker.Lock(lockCtx, "task", "default", waiting)
+	if err != nil {
+		t.Fatalf("%s stayed locked while it waited for a slot: %v", waiting, err)
+	}
+	unlock()
+	releaseStalled()
+
+	err = <-done
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, fmt.Sprintf("task %q", waiting)) || !strings.Contains(msg, "update slot") {
+		t.Fatalf("UpdateGateway = %v, want Unavailable naming %s's slot wait", err, waiting)
+	}
+}
+
+// UpdateGateway does not wait indefinitely for a task whose lock is held, such
+// as by a slow Resume: it reports that task and still updates the others. It
+// waits for the tasks at the same time, not one after another.
+func TestServer_UpdateGatewayBoundsTaskLockWait(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	locker := lock.NewMemoryLocker()
+	const lockTimeout = 300 * time.Millisecond
+	srv := server.NewServer(mem, tm, server.Options{Locker: locker, GatewayTaskLockTimeout: lockTimeout})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	// More than UpdateGateway updates at once: their lock waits still overlap.
+	var busy []string
+	for i := range 10 {
+		busy = append(busy, fmt.Sprintf("busy-%d", i))
+	}
+	for _, name := range append([]string{"free"}, busy...) {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+		if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: name}); err != nil {
+			t.Fatalf("ResumeTask(%s): %v", name, err)
+		}
+	}
+	for _, name := range busy {
+		unlock, err := locker.Lock(ctx, "task", "default", name)
+		if err != nil {
+			t.Fatalf("Lock(%s): %v", name, err)
+		}
+		defer unlock()
+	}
+
+	start := time.Now()
+	_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+	if elapsed := time.Since(start); elapsed >= 2*lockTimeout {
+		t.Errorf("UpdateGateway took %v with %d tasks locked, want under %v", elapsed, len(busy), 2*lockTimeout)
+	}
+	msg := status.Convert(err).Message()
+	if status.Code(err) != codes.Unavailable || !strings.Contains(msg, "task's lock") || strings.Contains(msg, `task "free"`) {
+		t.Fatalf("UpdateGateway with tasks locked = %v, want Unavailable naming the locked tasks", err)
+	}
+	for _, name := range busy {
+		if !strings.Contains(msg, fmt.Sprintf("task %q", name)) {
+			t.Errorf("UpdateGateway error %q does not name %s", msg, name)
+		}
+	}
+	want := map[string]string{"free": "b.example.com"}
+	for _, name := range busy {
+		want[name] = "a.example.com"
+	}
+	for task, want := range want {
+		policy, _ := sub.EgressPolicy("default", task)
+		if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != want {
+			t.Errorf("%s allows %q, want %q", task, got, want)
+		}
+	}
+}
+
+// A suspend or resume fails when the task's actor no longer exists on
+// Substrate, and does not create another one.
+func TestServer_SuspendAndResumeTask_ActorGone(t *testing.T) {
+	ctx := context.Background()
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	// The actor is removed outside AX.
+	if err := sub.Client().DeleteActor(ctx, "default", "task"); err != nil {
+		t.Fatalf("DeleteActor: %v", err)
+	}
+	const wantMsg = "the task's actor no longer exists on Substrate; delete the task and create it again"
+	_, err := srv.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{Name: "task"})
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.FailedPrecondition || !strings.Contains(msg, wantMsg) {
+		t.Errorf("SuspendTask: got %v, want FailedPrecondition %q", err, wantMsg)
+	}
+	_, err = srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task"})
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.FailedPrecondition || !strings.Contains(msg, wantMsg) {
+		t.Errorf("ResumeTask: got %v, want FailedPrecondition %q", err, wantMsg)
+	}
+	if actor, ok := sub.Actor("default", "task"); ok {
+		t.Errorf("the task has a new actor %v, want none", actor)
+	}
+}
+
+// A resume fails while the store cannot read the task's Workspace, and does
+// not start the task's actor. Neither the Workspace nor the Gateway is deleted
+// while the store cannot list the tasks that may bind it. A Workspace that no
+// longer exists is not an error.
+func TestServer_ResumeAndSuspendWithStoreError(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	if err := mem.SaveWorkspace(ctx, &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws"},
+		Spec:     &v1alpha1.WorkspaceSpec{},
+	}); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+	if err := mem.SaveGateway(ctx, &v1alpha1.Gateway{
+		Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+		Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+			Https: &ateapipb.HttpsRule{Hostnames: []string{"a.example.com"}},
+		}}},
+	}); err != nil {
+		t.Fatalf("SaveGateway: %v", err)
+	}
+	if _, err := server.NewServer(mem, newTestTaskManager(sub)).CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec: &v1alpha1.TaskSpec{
+			Profile:   &v1alpha1.Profile{Image: "alpine"},
+			Workspace: &v1alpha1.WorkspaceRef{Name: "ws"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
+		},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	storeErr := errors.New("store unavailable")
+	noWorkspace := server.NewServer(&failGetWorkspaceStore{Store: mem, err: storeErr}, newTestTaskManager(sub))
+	const wsMsg = `getting workspace "ws": store unavailable`
+	if _, err := noWorkspace.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != wsMsg {
+		t.Errorf("ResumeTask: got %v, want Internal %q", err, wsMsg)
+	}
+	if actor, _ := sub.Actor("default", "task"); actor.GetStatus().GetState() != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Errorf("actor state after the failed request = %v, want suspended", actor.GetStatus().GetState())
+	}
+
+	noList := server.NewServer(&failListTasksStore{Store: mem, err: storeErr}, newTestTaskManager(sub))
+	const listMsg = "listing tasks: store unavailable"
+	if _, err := noList.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != listMsg {
+		t.Errorf("DeleteWorkspace: got %v, want Internal %q", err, listMsg)
+	}
+	if _, err := noList.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"}); status.Code(err) != codes.Internal || status.Convert(err).Message() != listMsg {
+		t.Errorf("DeleteGateway: got %v, want Internal %q", err, listMsg)
+	}
+
+	if err := mem.DeleteWorkspace(ctx, "default", "ws"); err != nil {
+		t.Fatalf("DeleteWorkspace: %v", err)
+	}
+	srv := server.NewServer(mem, newTestTaskManager(sub))
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task"}); err != nil {
+		t.Errorf("ResumeTask: %v", err)
+	}
+	if _, err := srv.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{Name: "task"}); err != nil {
+		t.Errorf("SuspendTask: %v", err)
+	}
+}
+
+// CreateGateway makes a new gateway and UpdateGateway replaces an existing
+// one; neither does the other's work.
+func TestServer_CreateAndUpdateGateway(t *testing.T) {
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(substratetest.NewServer(t)))
+	ctx := context.Background()
+	// Every request carries timestamps, as a manifest copied from
+	// `ax get gateway` does. The server keeps its own.
+	copied := timestamppb.New(time.Unix(1, 0))
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw", CreateTime: copied, UpdateTime: copied, DeleteTime: copied},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("a.example.com")}); status.Code(err) != codes.NotFound {
+		t.Fatalf("UpdateGateway before create: got %v, want NotFound", err)
+	}
+	created, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")})
+	if err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("b.example.com")}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("CreateGateway again: got %v, want AlreadyExists", err)
+	}
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+
+	got, err := srv.GetGateway(ctx, &v1alpha1.GetGatewayRequest{Name: "gw"})
+	if err != nil {
+		t.Fatalf("GetGateway: %v", err)
+	}
+	if hostname := got.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0]; hostname != "b.example.com" {
+		t.Errorf("hostname after update = %q, want b.example.com", hostname)
+	}
+	if meta := created.GetMetadata(); meta.GetCreateTime().AsTime().Equal(copied.AsTime()) || !meta.GetUpdateTime().AsTime().Equal(meta.GetCreateTime().AsTime()) {
+		t.Errorf("expected CreateGateway to assign CreateTime and UpdateTime, got %v and %v", meta.GetCreateTime(), meta.GetUpdateTime())
+	}
+	if !got.GetMetadata().GetCreateTime().AsTime().Equal(created.GetMetadata().GetCreateTime().AsTime()) {
+		t.Errorf("expected CreateTime to be preserved across update")
+	}
+	if meta := got.GetMetadata(); meta.GetUpdateTime().AsTime().Before(meta.GetCreateTime().AsTime()) || meta.GetDeleteTime() != nil {
+		t.Errorf("expected UpdateGateway to assign UpdateTime and ignore DeleteTime, got %v and %v", meta.GetUpdateTime(), meta.GetDeleteTime())
+	}
+}
+
+func TestServer_DirectTaskManagerLifecycle(t *testing.T) {
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(sub))
 	ctx := context.Background()
 
 	// 1. CreateTask creates the task's actor, suspended
 	task, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "task-rec"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		},
 	})
 	if err != nil {
@@ -424,8 +1367,8 @@ func TestServer_DirectReconcilerLifecycle(t *testing.T) {
 	if _, ok := sub.Template(tmpl.GetAtespace(), tmpl.GetName()); !ok {
 		t.Errorf("expected ActorTemplate %s/%s to be created", tmpl.GetAtespace(), tmpl.GetName())
 	}
-	if task.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("expected phase Suspended, got %s", task.GetStatus().GetPhase())
+	if task.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("expected state SUSPENDED, got %v", task.GetStatus().GetState())
 	}
 
 	// 2. ResumeTask resumes the actor
@@ -437,8 +1380,8 @@ func TestServer_DirectReconcilerLifecycle(t *testing.T) {
 	if state := actor.GetStatus().GetState(); state != ateapipb.ActorState_ACTOR_STATE_RUNNING {
 		t.Errorf("actor state after ResumeTask = %v, want RUNNING", state)
 	}
-	if task.GetStatus().GetPhase() != "Running" {
-		t.Errorf("expected phase Running, got %s", task.GetStatus().GetPhase())
+	if task.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Errorf("expected state RUNNING, got %v", task.GetStatus().GetState())
 	}
 
 	// 3. SuspendTask suspends the actor
@@ -450,11 +1393,11 @@ func TestServer_DirectReconcilerLifecycle(t *testing.T) {
 	if state := actor.GetStatus().GetState(); state != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
 		t.Errorf("actor state after SuspendTask = %v, want SUSPENDED", state)
 	}
-	if task.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("expected phase Suspended, got %s", task.GetStatus().GetPhase())
+	if task.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("expected state SUSPENDED, got %v", task.GetStatus().GetState())
 	}
 
-	// 4. DeleteTask deletes the actor and its ActorTemplate
+	// 4. DeleteTask deletes the actor and preserves shared ax-* profile templates.
 	_, err = srv.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Name: "task-rec"})
 	if err != nil {
 		t.Fatalf("DeleteTask: %v", err)
@@ -462,8 +1405,8 @@ func TestServer_DirectReconcilerLifecycle(t *testing.T) {
 	if _, ok := sub.Actor("default", "task-rec"); ok {
 		t.Error("expected the actor to be deleted")
 	}
-	if _, ok := sub.Template(tmpl.GetAtespace(), tmpl.GetName()); ok {
-		t.Errorf("expected ActorTemplate %s/%s to be deleted", tmpl.GetAtespace(), tmpl.GetName())
+	if _, ok := sub.Template(tmpl.GetAtespace(), tmpl.GetName()); !ok {
+		t.Errorf("expected shared profile ActorTemplate %s/%s to be preserved", tmpl.GetAtespace(), tmpl.GetName())
 	}
 
 	// 5. Verify task is gone
@@ -473,23 +1416,24 @@ func TestServer_DirectReconcilerLifecycle(t *testing.T) {
 	}
 }
 
-func TestServer_DeleteTask_BlocksAndSetsPhaseTerminating(t *testing.T) {
+func TestServer_DeleteTask_BlocksAndSetsDeleteTime(t *testing.T) {
 	st := memory.NewStore()
-	var observedPhaseDuringDelete string
+	var observedDeleteTimeDuringDelete bool
 	sub := substratetest.NewServer(t)
 	sub.SetOnDeleteActor(func() {
 		task, err := st.GetTask(context.Background(), "default", "task-term")
-		if err == nil && task.Status != nil {
-			observedPhaseDuringDelete = task.Status.Phase
+		if err == nil && task.GetMetadata().GetDeleteTime() != nil {
+			observedDeleteTimeDuringDelete = true
 		}
 	})
-	srv := server.NewServer(st, newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
 	_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "task-term"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		},
 	})
 	if err != nil {
@@ -501,8 +1445,8 @@ func TestServer_DeleteTask_BlocksAndSetsPhaseTerminating(t *testing.T) {
 		t.Fatalf("DeleteTask: %v", err)
 	}
 
-	if observedPhaseDuringDelete != v1alpha1.PhaseTerminating {
-		t.Errorf("expected phase %q during delete, got %q", v1alpha1.PhaseTerminating, observedPhaseDuringDelete)
+	if !observedDeleteTimeDuringDelete {
+		t.Error("expected metadata.delete_time to be set during delete")
 	}
 
 	_, err = srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "task-term"})
@@ -514,13 +1458,14 @@ func TestServer_DeleteTask_BlocksAndSetsPhaseTerminating(t *testing.T) {
 func TestServer_DeleteTask_ReconcileErrorRetainsTask(t *testing.T) {
 	st := memory.NewStore()
 	sub := substratetest.NewServer(t)
-	srv := server.NewServer(st, newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
 	_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "task-err"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		},
 	})
 	if err != nil {
@@ -537,67 +1482,124 @@ func TestServer_DeleteTask_ReconcileErrorRetainsTask(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected task to remain in store, got %v", err)
 	}
-	if task.GetStatus().GetPhase() != v1alpha1.PhaseTerminating {
-		t.Errorf("expected phase %q, got %q", v1alpha1.PhaseTerminating, task.GetStatus().GetPhase())
+	if task.GetMetadata().GetDeleteTime() == nil {
+		t.Error("expected metadata.delete_time to be set after failed delete")
+	}
+	if got := v1alpha1.FormatTaskState(task); got != v1alpha1.ReasonTerminating {
+		t.Errorf("FormatTaskState = %q, want %q", got, v1alpha1.ReasonTerminating)
 	}
 }
 
-type failUpdateStatusStore struct {
+type failSaveTaskStore struct {
 	store.Store
-	failUpdateStatus bool
+	failSave bool
+	onSave   func() // runs before a save, if set
 }
 
-func (f *failUpdateStatusStore) UpdateTaskStatus(ctx context.Context, atespace, name string, status *v1alpha1.TaskStatus) error {
-	if f.failUpdateStatus {
+func (f *failSaveTaskStore) SaveTask(ctx context.Context, task *v1alpha1.Task) error {
+	if f.onSave != nil {
+		f.onSave()
+	}
+	if f.failSave {
 		return errors.New("simulated store failure")
 	}
-	return f.Store.UpdateTaskStatus(ctx, atespace, name, status)
+	return f.Store.SaveTask(ctx, task)
 }
 
-func TestServer_DeleteTask_UpdateStatusError(t *testing.T) {
-	base := memory.NewStore()
-	st := &failUpdateStatusStore{Store: base}
+func TestServer_DeleteTask_SetDeleteTimeError(t *testing.T) {
+	st := &failSaveTaskStore{Store: memory.NewStore()}
 	sub := substratetest.NewServer(t)
-	srv := server.NewServer(st, newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
 	_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "task-status-fail"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		},
 	})
 	if err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
 
-	st.failUpdateStatus = true
+	st.failSave = true
 	_, err = srv.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Name: "task-status-fail"})
 	if err == nil {
-		t.Fatal("expected DeleteTask to fail when UpdateTaskStatus fails")
+		t.Fatal("expected DeleteTask to fail when persisting delete_time fails")
 	}
 	if sub.DeleteActorCalls() != 0 {
-		t.Errorf("expected no DeleteActor call if UpdateTaskStatus fails, got %d", sub.DeleteActorCalls())
+		t.Errorf("expected no DeleteActor call if persisting delete_time fails, got %d", sub.DeleteActorCalls())
+	}
+}
+
+func TestServer_ResumeAfterFailedDeleteClearsDeleteTime(t *testing.T) {
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(st, newTestTaskManager(sub))
+	ctx := context.Background()
+
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+		Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "task-cancel-del"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+
+	sub.SetErrors(substratetest.Errors{DeleteActor: status.Error(codes.Internal, "substrate failure")})
+	if _, err := srv.DeleteTask(ctx, &v1alpha1.DeleteTaskRequest{Name: "task-cancel-del"}); err == nil {
+		t.Fatal("expected DeleteTask to fail")
+	}
+	sub.SetErrors(substratetest.Errors{})
+
+	resumed, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task-cancel-del"})
+	if err != nil {
+		t.Fatalf("ResumeTask: %v", err)
+	}
+	if resumed.GetMetadata().GetDeleteTime() != nil {
+		t.Errorf("expected metadata.delete_time cleared, got %v", resumed.GetMetadata().GetDeleteTime())
+	}
+	if resumed.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Errorf("resumed state = %v, want RUNNING", resumed.GetStatus().GetState())
+	}
+
+	stored, err := st.GetTask(ctx, "default", "task-cancel-del")
+	if err != nil {
+		t.Fatalf("store.GetTask: %v", err)
+	}
+	if stored.GetMetadata().GetDeleteTime() != nil {
+		t.Errorf("stored delete_time = %v, want nil", stored.GetMetadata().GetDeleteTime())
+	}
+	assertNoActorState(t, stored)
+
+	got, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "task-cancel-del"})
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Errorf("GetTask state = %v, want RUNNING", got.GetStatus().GetState())
 	}
 }
 
 func TestServer_SuspendTask_ReconcileErrorRetainsRunningState(t *testing.T) {
-	// The actor's worker reports its workspace as ready, so the running task is Ready.
+	// The task's runner reports its workspace as ready, so the running task is Ready.
 	readySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer readySrv.Close()
 
 	st := memory.NewStore()
-	workerIP := readySrv.Listener.Addr().String()
 	sub := substratetest.NewServer(t)
-	sub.SetWorkerIP(workerIP)
-	srv := server.NewServer(st, newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	rec.RouterURL = readySrv.URL
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
 	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "task-suspend-err"},
-		Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 	}}); err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
@@ -605,8 +1607,8 @@ func TestServer_SuspendTask_ReconcileErrorRetainsRunningState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResumeTask: %v", err)
 	}
-	if ready := readyCondition(running); running.GetStatus().GetPhase() != "Running" || ready.GetStatus() != "True" {
-		t.Fatalf("ResumeTask status = %v, want Running with Ready=True", running.GetStatus())
+	if ready := readyCondition(running); running.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING || ready.GetStatus() != "True" {
+		t.Fatalf("ResumeTask status = %v, want RUNNING with Ready=True", running.GetStatus())
 	}
 
 	sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.Internal, "substrate suspend error")})
@@ -619,11 +1621,8 @@ func TestServer_SuspendTask_ReconcileErrorRetainsRunningState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if stored.GetStatus().GetPhase() != "Running" {
-		t.Errorf("stored phase = %q, want Running after failed suspension", stored.GetStatus().GetPhase())
-	}
-	if stored.GetStatus().GetWorkerIp() != workerIP {
-		t.Errorf("stored worker IP = %q, want %s", stored.GetStatus().GetWorkerIp(), workerIP)
+	if stored.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING {
+		t.Errorf("stored state = %v, want RUNNING after failed suspension", stored.GetStatus().GetState())
 	}
 	if ready := readyCondition(stored); ready.GetStatus() != "True" || ready.GetReason() != v1alpha1.ReasonTaskRunning {
 		t.Errorf("stored conditions = %v, want Ready=True (TaskRunning)", stored.GetStatus().GetConditions())
@@ -632,12 +1631,12 @@ func TestServer_SuspendTask_ReconcileErrorRetainsRunningState(t *testing.T) {
 
 func TestServer_SuspendTask_SuccessUpdatesStoredState(t *testing.T) {
 	st := memory.NewStore()
-	srv := server.NewServer(st, newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(st, newTestTaskManager(substratetest.NewServer(t)))
 	ctx := context.Background()
 
 	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 		Metadata: &v1alpha1.ObjectMeta{Name: "task-suspend-ok"},
-		Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 	}}); err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
@@ -649,8 +1648,8 @@ func TestServer_SuspendTask_SuccessUpdatesStoredState(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SuspendTask: %v", err)
 	}
-	if resp.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("response phase = %q, want Suspended", resp.GetStatus().GetPhase())
+	if resp.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("response state = %v, want SUSPENDED", resp.GetStatus().GetState())
 	}
 
 	stored, err := st.GetTask(ctx, "default", "task-suspend-ok")
@@ -665,8 +1664,8 @@ func TestServer_SuspendTask_SuccessUpdatesStoredState(t *testing.T) {
 func assertNoActorState(t *testing.T, stored *v1alpha1.Task) {
 	t.Helper()
 	st := stored.GetStatus()
-	if st.GetPhase() != "" || st.GetActor() != "" || st.GetWorkerIp() != "" {
-		t.Errorf("stored status has phase=%q actor=%q workerIP=%q, want all empty", st.GetPhase(), st.GetActor(), st.GetWorkerIp())
+	if st.GetState() != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED || st.GetActor() != "" {
+		t.Errorf("stored status has state=%v actor=%q, want UNSPECIFIED and empty", st.GetState(), st.GetActor())
 	}
 	for _, c := range st.GetConditions() {
 		if c.GetType() == "Ready" {
@@ -675,9 +1674,9 @@ func assertNoActorState(t *testing.T, stored *v1alpha1.Task) {
 	}
 }
 
-// newTestReconciler returns a TaskReconciler that runs tasks on sub.
-func newTestReconciler(sub *substratetest.Server) *controller.TaskReconciler {
-	return controller.NewTaskReconciler(sub.Client(), "test-template", v1alpha1.DefaultSystemNamespace, "")
+// newTestTaskManager returns a TaskManager that runs tasks on sub.
+func newTestTaskManager(sub *substratetest.Server) *controller.TaskManager {
+	return controller.NewTaskManager(sub.Client())
 }
 
 // readyCondition returns the task's Ready condition, or nil.
@@ -693,13 +1692,14 @@ func readyCondition(task *v1alpha1.Task) *v1alpha1.Condition {
 func TestServer_ReadsActorStateFromSubstrate(t *testing.T) {
 	st := memory.NewStore()
 	sub := substratetest.NewServer(t)
-	srv := server.NewServer(st, newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
 	for _, name := range []string{"observed-a", "observed-b"} {
 		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: name},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		}}); err != nil {
 			t.Fatalf("CreateTask(%s): %v", name, err)
 		}
@@ -717,7 +1717,7 @@ func TestServer_ReadsActorStateFromSubstrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if got.GetStatus().GetPhase() != "Running" || got.GetStatus().GetWorkerIp() != "10.244.1.7" || got.GetStatus().GetActor() != "observed-a" {
+	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING || got.GetStatus().GetActor() != "observed-a" {
 		t.Errorf("GetTask status = %v, want the actor's state", got.GetStatus())
 	}
 
@@ -726,7 +1726,7 @@ func TestServer_ReadsActorStateFromSubstrate(t *testing.T) {
 		t.Fatalf("ListTasks: %v", err)
 	}
 	for _, task := range list.GetTasks() {
-		if task.GetStatus().GetPhase() != "Running" || task.GetStatus().GetActor() != task.GetMetadata().GetName() {
+		if task.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_RUNNING || task.GetStatus().GetActor() != task.GetMetadata().GetName() {
 			t.Errorf("ListTasks status for %s = %v, want the actor's state", task.GetMetadata().GetName(), task.GetStatus())
 		}
 	}
@@ -740,8 +1740,8 @@ func TestServer_ReadsActorStateFromSubstrate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetTask: %v", err)
 	}
-	if got.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("phase after the actor was suspended on Substrate = %q, want Suspended", got.GetStatus().GetPhase())
+	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("state after the actor was suspended on Substrate = %v, want SUSPENDED", got.GetStatus().GetState())
 	}
 
 	stored, err := st.GetTask(ctx, "default", "observed-a")
@@ -751,22 +1751,22 @@ func TestServer_ReadsActorStateFromSubstrate(t *testing.T) {
 	assertNoActorState(t, stored)
 }
 
-func TestServer_CreateTask_InitialPhaseSuspended(t *testing.T) {
+func TestServer_CreateTask_InitialStateSuspended(t *testing.T) {
 	st := memory.NewStore()
-	srv := server.NewServer(st, newTestReconciler(substratetest.NewServer(t)))
+	srv := server.NewServer(st, newTestTaskManager(substratetest.NewServer(t)))
 	ctx := context.Background()
 
 	task, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "task-create-suspended"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		},
 	})
 	if err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
-	if task.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("returned task phase = %q, want Suspended", task.GetStatus().GetPhase())
+	if task.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("returned task state = %v, want SUSPENDED", task.GetStatus().GetState())
 	}
 
 	stored, err := st.GetTask(ctx, "default", "task-create-suspended")
@@ -776,41 +1776,203 @@ func TestServer_CreateTask_InitialPhaseSuspended(t *testing.T) {
 	assertNoActorState(t, stored)
 }
 
-func TestServer_CreateTask_ReconcileErrorMarksFailed(t *testing.T) {
-	st := memory.NewStore()
+// A create that fails after its actor exists stores no task and removes the
+// actor.
+func TestServer_CreateTask_FailureLeavesNothing(t *testing.T) {
+	st := &failSaveTaskStore{Store: memory.NewStore()}
 	sub := substratetest.NewServer(t)
-	sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.Internal, "substrate suspend actor failure")})
-	srv := server.NewServer(st, newTestReconciler(sub))
+	srv := server.NewServer(st, newTestTaskManager(sub))
+	ctx := context.Background()
+	create := func(ctx context.Context) error {
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
+			Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "task-create-fail"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			},
+		})
+		return err
+	}
+	assertNothingLeft := func() {
+		t.Helper()
+		if _, err := st.GetTask(ctx, "default", "task-create-fail"); !errors.Is(err, store.ErrNotFound) {
+			t.Errorf("stored task after a failed create: got %v, want ErrNotFound", err)
+		}
+		if actor, ok := sub.Actor("default", "task-create-fail"); ok {
+			t.Errorf("failed create left actor %v, want none", actor)
+		}
+	}
+
+	// 1. Substrate fails, and the request runs out of time while the call is
+	// retried.
+	sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.Unavailable, "substrate is unavailable")})
+	expiring, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if err := create(expiring); status.Code(err) != codes.Unavailable {
+		t.Fatalf("CreateTask while Substrate is unavailable: got %v, want Unavailable", err)
+	}
+	assertNothingLeft()
+
+	// 2. The store fails.
+	sub.SetErrors(substratetest.Errors{})
+	st.failSave = true
+	if err := create(ctx); status.Code(err) != codes.Internal {
+		t.Fatalf("CreateTask while the store fails: got %v, want Internal", err)
+	}
+	assertNothingLeft()
+}
+
+// hookLocker runs beforeRLock or beforeLock, if set, before it takes a shared
+// or exclusive lock, and fails the lock with the error that returns.
+type hookLocker struct {
+	lock.Locker
+	beforeRLock func(kind string) error
+	beforeLock  func(kind, name string) error
+}
+
+func (l *hookLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	if l.beforeLock != nil {
+		if err := l.beforeLock(kind, name); err != nil {
+			return nil, err
+		}
+	}
+	return l.Locker.Lock(ctx, kind, atespace, name)
+}
+
+func (l *hookLocker) RLock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	if l.beforeRLock != nil {
+		if err := l.beforeRLock(kind); err != nil {
+			return nil, err
+		}
+	}
+	return l.Locker.RLock(ctx, kind, atespace, name)
+}
+
+// DeleteWorkspace and DeleteGateway refuse only an object that a stored task
+// binds, and CreateTask stores its task last. Whichever runs first, no task
+// is left that binds a deleted object.
+func TestCreateTask_CoordinatesWithDeleteWorkspaceAndGateway(t *testing.T) {
+	// A lock that is never released fails the test instead of hanging it.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	mem := memory.NewStore()
+	st := &failSaveTaskStore{Store: mem}
+	locker := &hookLocker{Locker: lock.NewMemoryLocker()}
+	srv := server.NewServer(st, newTestTaskManager(substratetest.NewServer(t)), server.Options{Locker: locker})
+	saveWorkspace := func(uid string) error {
+		return mem.SaveWorkspace(ctx, &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "ws", Uid: uid}})
+	}
+	saveGateway := func() error {
+		return mem.SaveGateway(ctx, &v1alpha1.Gateway{Metadata: &v1alpha1.ObjectMeta{Name: "gw"}})
+	}
+	create := func() error {
+		_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+			Spec: &v1alpha1.TaskSpec{
+				Profile:   &v1alpha1.Profile{Image: "alpine"},
+				Workspace: &v1alpha1.WorkspaceRef{Name: "ws"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
+			},
+		}})
+		return err
+	}
+	if err := errors.Join(saveWorkspace("1"), saveGateway()); err != nil {
+		t.Fatalf("saving the workspace and the gateway: %v", err)
+	}
+
+	// 1. The delete runs first, or the object cannot be locked or read again:
+	// the create fails.
+	storeFails := func() error {
+		st.Store = &failGetGatewayStore{Store: mem, err: errors.New("store unavailable")}
+		return nil
+	}
+	for _, tc := range []struct {
+		name      string
+		lock      string // meanwhile runs just before CreateTask takes this lock
+		meanwhile func() error
+		wantCode  codes.Code
+		wantMsg   string
+	}{
+		{name: "lock fails", lock: "workspace", meanwhile: func() error { return errors.New("lock unavailable") }, wantCode: codes.Aborted, wantMsg: "locking workspace default/ws: lock unavailable"},
+		{name: "workspace deleted and created again", lock: "workspace", meanwhile: func() error { return saveWorkspace("2") }, wantCode: codes.FailedPrecondition, wantMsg: `workspace "ws" in atespace "default" was deleted while the task was created`},
+		{name: "store fails", lock: "gateway", meanwhile: storeFails, wantCode: codes.Internal, wantMsg: `getting gateway "gw": store unavailable`},
+		{name: "gateway deleted", lock: "gateway", meanwhile: func() error { return mem.DeleteGateway(ctx, "default", "gw") }, wantCode: codes.FailedPrecondition, wantMsg: `gateway "gw" in atespace "default" was deleted while the task was created`},
+	} {
+		locker.beforeRLock = func(kind string) error {
+			if kind != tc.lock {
+				return nil
+			}
+			return tc.meanwhile()
+		}
+		err := create()
+		st.Store = mem
+		if status.Code(err) != tc.wantCode || status.Convert(err).Message() != tc.wantMsg {
+			t.Fatalf("%s: CreateTask: got %v, want %v %q", tc.name, err, tc.wantCode, tc.wantMsg)
+		}
+	}
+
+	// 2. The create runs first: neither delete can take its lock while the
+	// task is stored, and both are refused once it is.
+	locker.beforeRLock = nil
+	if err := saveGateway(); err != nil {
+		t.Fatalf("SaveGateway: %v", err)
+	}
+	deleteWorkspace := func(ctx context.Context) codes.Code {
+		_, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"})
+		return status.Code(err)
+	}
+	deleteGateway := func(ctx context.Context) codes.Code {
+		_, err := srv.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"})
+		return status.Code(err)
+	}
+	st.onSave = func() {
+		for _, del := range []func(context.Context) codes.Code{deleteWorkspace, deleteGateway} {
+			short, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+			if code := del(short); code != codes.Aborted {
+				t.Errorf("delete while the task is stored: got %v, want Aborted", code)
+			}
+			cancel()
+		}
+	}
+	if err := create(); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if ws, gw := deleteWorkspace(ctx), deleteGateway(ctx); ws != codes.FailedPrecondition || gw != codes.FailedPrecondition {
+		t.Errorf("deletes after the task is stored: got %v and %v, want FailedPrecondition", ws, gw)
+	}
+}
+
+// TestCreateTask_IgnoresServerAssignedFields creates a task from a manifest
+// copied from `ax get task`, which carries metadata.uid, the timestamps, and
+// status. The server must assign its own.
+func TestCreateTask_IgnoresServerAssignedFields(t *testing.T) {
+	srv := server.NewServer(memory.NewStore(), newTestTaskManager(substratetest.NewServer(t)))
 	ctx := context.Background()
 
+	copied := timestamppb.New(time.Unix(1, 0))
 	_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
-			Metadata: &v1alpha1.ObjectMeta{Name: "task-create-fail"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Metadata: &v1alpha1.ObjectMeta{Name: "task-copy", Uid: "copied-uid", CreateTime: copied, DeleteTime: copied},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			Status:   &v1alpha1.TaskStatus{ResolvedArgv: []string{"copied"}, AteTemplate: &v1alpha1.ObjectRef{}},
 		},
 	})
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("expected Internal error when Substrate fails to suspend the new actor, got %v", err)
-	}
-
-	// Task was saved and updated to Failed phase in store
-	stored, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "task-create-fail"})
 	if err != nil {
-		t.Fatalf("expected task to exist in store after a failed create, got %v", err)
-	}
-	if stored.GetStatus().GetPhase() != v1alpha1.PhaseFailed {
-		t.Errorf("stored phase = %q, want Failed", stored.GetStatus().GetPhase())
+		t.Fatalf("CreateTask: %v", err)
 	}
 
-	// Because task already exists in store, attempting to create it again must fail with FailedPrecondition
-	_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
-		Task: &v1alpha1.Task{
-			Metadata: &v1alpha1.ObjectMeta{Name: "task-create-fail"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
-		},
-	})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("expected FailedPrecondition on duplicate create, got %v", err)
+	task, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "task-copy"})
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	meta := task.GetMetadata()
+	if meta.GetUid() == "" || meta.GetUid() == "copied-uid" {
+		t.Errorf("uid = %q, want a server-assigned uid", meta.GetUid())
+	}
+	if meta.GetCreateTime().AsTime().Equal(copied.AsTime()) || meta.GetDeleteTime() != nil {
+		t.Errorf("createTime = %v, deleteTime = %v, want the client-supplied timestamps ignored", meta.GetCreateTime(), meta.GetDeleteTime())
+	}
+	if argv := task.GetStatus().GetResolvedArgv(); len(argv) != 0 {
+		t.Errorf("status.resolvedArgv = %v, want the client-supplied status ignored", argv)
 	}
 }
 
@@ -818,164 +1980,304 @@ func TestServer_TransientSubstrateUnavailableRecovery(t *testing.T) {
 	st := memory.NewStore()
 	sub := substratetest.NewServer(t)
 	sub.SetErrors(substratetest.Errors{CreateAtespace: status.Error(codes.DeadlineExceeded, "substrate control plane timed out")})
-	srv := server.NewServer(st, newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
-	// 1. CreateTask while Substrate is unavailable records Phase="Pending" (not "Failed")
-	// and returns codes.Unavailable.
+	// 1. CreateTask while Substrate is unavailable returns codes.Unavailable.
 	_, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "simple-task"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
 		},
 	})
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable from CreateTask when Substrate is unreachable, got %v", err)
 	}
 
-	stored, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "simple-task"})
-	if err != nil {
-		t.Fatalf("GetTask failed: %v", err)
-	}
-	if stored.GetStatus().GetPhase() != v1alpha1.PhasePending {
-		t.Errorf("expected stored phase 'Pending' after transient Substrate error, got %q", stored.GetStatus().GetPhase())
-	}
-
-	// 2. Re-applying a Pending task with a different spec is rejected to preserve immutability.
-	_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
-		Task: &v1alpha1.Task{
-			Metadata: &v1alpha1.ObjectMeta{Name: "simple-task"},
-			Spec:     &v1alpha1.TaskSpec{Image: "debian"},
-		},
-	})
-	if status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("expected FailedPrecondition when re-applying Pending task with modified spec, got %v", err)
-	}
-
-	// 3. Re-applying a Pending task with omitted status preserves stored status conditions
-	// rather than dropping them before reconciliation. Steps 3 and 4 fail at SuspendActor,
-	// which leaves the conditions it is given alone; a failing CreateAtespace would
-	// overwrite Ready with SubstrateUnavailable whatever the server passed in.
-	sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.DeadlineExceeded, "substrate timed out suspending actor")})
-	_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
-		Task: &v1alpha1.Task{
-			Metadata: &v1alpha1.ObjectMeta{Name: "simple-task"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
-		},
-	})
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("expected Unavailable on retry while Substrate is still down, got %v", err)
-	}
-	retried, err := st.GetTask(ctx, "default", "simple-task")
-	if err != nil {
-		t.Fatalf("store GetTask: %v", err)
-	}
-	if conds := retried.GetStatus().GetConditions(); len(conds) != 1 || conds[0].GetReason() != v1alpha1.ReasonSubstrateUnavailable {
-		t.Errorf("expected stored condition SubstrateUnavailable to be preserved on omitted-status retry, got %v", conds)
-	}
-
-	// 4. Re-applying a Pending task with client-supplied conditions reuses the stored task
-	// rather than overwriting status with client-supplied values.
-	_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
-		Task: &v1alpha1.Task{
-			Metadata: &v1alpha1.ObjectMeta{Name: "simple-task"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
-			Status: &v1alpha1.TaskStatus{
-				Phase: "Running",
-				Conditions: []*v1alpha1.Condition{
-					{Type: "Ready", Status: "True", Reason: "ClientForged"},
-				},
-			},
-		},
-	})
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("expected Unavailable on retry while Substrate is still down, got %v", err)
-	}
-	retried, err = st.GetTask(ctx, "default", "simple-task")
-	if err != nil {
-		t.Fatalf("store GetTask: %v", err)
-	}
-	if conds := retried.GetStatus().GetConditions(); len(conds) != 1 || conds[0].GetReason() != v1alpha1.ReasonSubstrateUnavailable {
-		t.Errorf("expected client-supplied conditions to be ignored on Pending retry, got %v", conds)
-	}
-
-	// 5. Once Substrate recovers, re-applying CreateTask with the unchanged spec succeeds
-	// for a Pending task and transitions it to Suspended.
+	// 2. Nothing was stored, so once Substrate recovers CreateTask succeeds, also
+	// with a different spec.
 	sub.SetErrors(substratetest.Errors{})
 	created, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{
 		Task: &v1alpha1.Task{
 			Metadata: &v1alpha1.ObjectMeta{Name: "simple-task"},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "debian"}},
 		},
 	})
 	if err != nil {
-		t.Fatalf("CreateTask retry after Substrate recovery failed: %v", err)
+		t.Fatalf("CreateTask after Substrate recovery failed: %v", err)
 	}
-	if created.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("expected phase 'Suspended' after recovery, got %q", created.GetStatus().GetPhase())
-	}
-	if !created.GetMetadata().GetCreateTime().AsTime().Equal(stored.GetMetadata().GetCreateTime().AsTime()) {
-		t.Errorf("expected CreateTime to be preserved across Pending re-apply")
+	if created.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_SUSPENDED {
+		t.Errorf("expected state SUSPENDED after recovery, got %v", created.GetStatus().GetState())
 	}
 
-	// 6. ResumeTask during a brief Substrate outage keeps the task Pending instead of Failed.
+	// 3. ResumeTask during a brief Substrate outage returns codes.Unavailable.
 	sub.SetErrors(substratetest.Errors{ResumeActor: status.Error(codes.DeadlineExceeded, "substrate worker pool temporarily unreachable")})
 	_, err = srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "simple-task"})
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable from ResumeTask when Substrate is unreachable, got %v", err)
 	}
-	storedAfterResumeErr, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "simple-task"})
-	if err != nil {
-		t.Fatalf("GetTask failed: %v", err)
-	}
-	if storedAfterResumeErr.GetStatus().GetPhase() != v1alpha1.PhasePending {
-		t.Errorf("expected stored phase 'Pending' after transient ResumeTask error, got %q", storedAfterResumeErr.GetStatus().GetPhase())
+}
+
+// Resuming and reverting actors map to TASK_STATE_RESUMING and
+// TASK_STATE_REVERTING on read, and CreateTask must reject re-applying an
+// already-created task rather than running the create path and suspending the
+// resuming actor.
+func TestCreateTask_RejectsResumingTask(t *testing.T) {
+	for actorState, wantState := range map[ateapipb.ActorState]v1alpha1.TaskState{
+		ateapipb.ActorState_ACTOR_STATE_RESUMING:  v1alpha1.TaskState_TASK_STATE_RESUMING,
+		ateapipb.ActorState_ACTOR_STATE_REVERTING: v1alpha1.TaskState_TASK_STATE_REVERTING,
+	} {
+		t.Run(actorState.String(), func(t *testing.T) {
+			st := memory.NewStore()
+			sub := substratetest.NewServer(t)
+			rec := newTestTaskManager(sub)
+			srv := server.NewServer(st, rec)
+			ctx := context.Background()
+
+			spec := &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}}
+			if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "resuming-task"},
+				Spec:     spec,
+			}}); err != nil {
+				t.Fatalf("CreateTask: %v", err)
+			}
+
+			actor, ok := sub.Actor("default", "resuming-task")
+			if !ok {
+				t.Fatal("expected actor to exist")
+			}
+			actor.Status = &ateapipb.ActorStatus{State: actorState}
+			sub.SetActor(actor)
+
+			got, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "resuming-task"})
+			if err != nil {
+				t.Fatalf("GetTask: %v", err)
+			}
+			if got.GetStatus().GetState() != wantState {
+				t.Fatalf("GetTask state = %v, want %v", got.GetStatus().GetState(), wantState)
+			}
+			if ready := readyCondition(got); ready.GetReason() != v1alpha1.ReasonResuming {
+				t.Fatalf("Ready = %v, want reason %q", ready, v1alpha1.ReasonResuming)
+			}
+
+			_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+				Metadata: &v1alpha1.ObjectMeta{Name: "resuming-task"},
+				Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+			}})
+			if status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("CreateTask on %v actor: got %v, want FailedPrecondition", actorState, err)
+			}
+
+			after, _ := sub.Actor("default", "resuming-task")
+			if after.GetStatus().GetState() != actorState {
+				t.Errorf("actor state changed to %v after rejected CreateTask; want %v preserved", after.GetStatus().GetState(), actorState)
+			}
+		})
 	}
 }
 
-// A failed create stores phase Failed. A later successful suspend or resume
-// clears it, so the phase is read from the actor again.
-func TestServer_SuccessClearsStoredFailure(t *testing.T) {
+func TestCreateTask_InheritsWorkspaceProfile(t *testing.T) {
+	st := memory.NewStore()
 	sub := substratetest.NewServer(t)
-	srv := server.NewServer(memory.NewStore(), newTestReconciler(sub))
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
 	ctx := context.Background()
 
-	// createFailed creates a task whose actor exists but could not be
-	// suspended, which leaves its stored phase Failed.
-	createFailed := func(name string) {
+	// When a Workspace in the store defines a profile with ateTemplate,
+	// a task omitting spec.profile inherits the Workspace's template.
+	if _, err := rec.Client().EnsureActorTemplateWithImage(ctx, "default", "default", "default", "ws-user-tpl", "alpine", "", nil, nil); err != nil {
+		t.Fatalf("EnsureActorTemplateWithImage: %v", err)
+	}
+	if err := st.SaveWorkspace(ctx, &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws-tpl", Atespace: "default"},
+		Spec:     &v1alpha1.WorkspaceSpec{Profile: &v1alpha1.Profile{AteTemplate: &v1alpha1.ObjectRef{Name: "ws-user-tpl"}}},
+	}); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+	inherited, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "inherits-ws-tpl"},
+		Spec:     &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "ws-tpl"}},
+	}})
+	if err != nil {
+		t.Fatalf("CreateTask inheriting workspace ateTemplate: %v", err)
+	}
+	if got := inherited.GetStatus().GetAteTemplate().GetName(); got != "ws-user-tpl" {
+		t.Errorf("AteTemplate.Name = %q, want ws-user-tpl", got)
+	}
+
+	// With no default image, a task omitting spec.profile is rejected when
+	// its Workspace has no profile to inherit.
+	if err := st.SaveWorkspace(ctx, &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws-no-profile", Atespace: "default"},
+		Spec:     &v1alpha1.WorkspaceSpec{},
+	}); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+	_, err = srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "nothing-to-inherit"},
+		Spec:     &v1alpha1.TaskSpec{Workspace: &v1alpha1.WorkspaceRef{Name: "ws-no-profile"}},
+	}})
+	if status.Code(err) != codes.InvalidArgument || !strings.Contains(err.Error(), "spec.profile") {
+		t.Fatalf("CreateTask without a profile to inherit = %v, want InvalidArgument about spec.profile", err)
+	}
+	if _, err := st.GetTask(ctx, "default", "nothing-to-inherit"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("expected rejected task not to be saved, got %v", err)
+	}
+
+	overrideTask, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "overrides-ws-profile"},
+		Spec: &v1alpha1.TaskSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "ws-tpl"},
+			Profile: &v1alpha1.Profile{
+				Image: "alpine",
+				Resources: &v1alpha1.ResourcesSpec{
+					Limits: &v1alpha1.ResourceList{Memory: "1Gi"},
+				},
+			},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("CreateTask with explicit profile over workspace ateTemplate.name failed: %v", err)
+	}
+	if got := overrideTask.GetStatus().GetAteTemplate().GetName(); !strings.HasPrefix(got, "ax-") {
+		t.Errorf("AteTemplate.Name = %q, want profile template prefix ax-", got)
+	}
+}
+
+func TestServer_ActorUIDIsLiveAndNotStored(t *testing.T) {
+	st := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	rec := newTestTaskManager(sub)
+	srv := server.NewServer(st, rec)
+	ctx := t.Context()
+	// Even a client-supplied UID must not enter storage.
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "identity"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}},
+		Status:   &v1alpha1.TaskStatus{ActorUid: "client-uid"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	assertNotStored := func() {
 		t.Helper()
-		sub.SetErrors(substratetest.Errors{SuspendActor: status.Error(codes.Internal, "substrate suspend failure")})
-		defer sub.SetErrors(substratetest.Errors{})
-		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
-			Metadata: &v1alpha1.ObjectMeta{Name: name},
-			Spec:     &v1alpha1.TaskSpec{Image: "alpine"},
-		}}); status.Code(err) != codes.Internal {
-			t.Fatalf("CreateTask(%s): got %v, want Internal", name, err)
-		}
-		task, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: name})
+		stored, err := st.GetTask(ctx, "default", "identity")
 		if err != nil {
-			t.Fatalf("GetTask(%s): %v", name, err)
+			t.Fatal(err)
 		}
-		if task.GetStatus().GetPhase() != v1alpha1.PhaseFailed {
-			t.Fatalf("phase of %s after a failed create = %q, want Failed", name, task.GetStatus().GetPhase())
+		if uid := stored.GetStatus().GetActorUid(); uid != "" {
+			t.Fatalf("stored actor UID = %q, want empty", uid)
 		}
+	}
+	assertNotStored()
+	for _, uid := range []string{"uid-original", "uid-recreated"} {
+		t.Run(uid, func(t *testing.T) {
+			actor, _ := sub.Actor("default", "identity")
+			actor.Metadata.Uid = uid
+			sub.SetActor(actor)
+			got, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "identity"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.GetStatus().GetActorUid() != uid {
+				t.Errorf("GetTask UID = %q, want %q", got.GetStatus().GetActorUid(), uid)
+			}
+			list, err := srv.ListTasks(ctx, &v1alpha1.ListTasksRequest{Atespace: "default"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(list.Tasks) != 1 || list.Tasks[0].GetStatus().GetActorUid() != uid {
+				t.Fatalf("ListTasks = %v, want one task with UID %q", list.Tasks, uid)
+			}
+		})
+	}
+	// Both mutation paths read the actor before writing the task status.
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "identity"}); err != nil {
+		t.Fatal(err)
+	}
+	assertNotStored()
+	if _, err := srv.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{Name: "identity"}); err != nil {
+		t.Fatal(err)
+	}
+	assertNotStored()
+	if err := sub.Client().DeleteActor(ctx, "default", "identity"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := srv.GetTask(ctx, &v1alpha1.GetTaskRequest{Name: "identity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid := got.GetStatus().GetActorUid(); uid != "" {
+		t.Errorf("UID after actor deletion = %q, want empty", uid)
+	}
+}
+
+// spyIndexStore wraps a Store to verify that delete handlers look up bound
+// tasks through secondary indexes (with limit=1) instead of scanning all tasks
+// via ListTasks.
+type spyIndexStore struct {
+	store.Store
+	listTasksCalls int
+	indexLimits    []int64
+}
+
+func (s *spyIndexStore) ListTasks(ctx context.Context, atespace string, limit, offset int64) ([]*v1alpha1.Task, error) {
+	s.listTasksCalls++
+	return s.Store.ListTasks(ctx, atespace, limit, offset)
+}
+
+func (s *spyIndexStore) ListTaskNamesByWorkspace(ctx context.Context, atespace, workspace string, limit int64) ([]string, error) {
+	s.indexLimits = append(s.indexLimits, limit)
+	return s.Store.ListTaskNamesByWorkspace(ctx, atespace, workspace, limit)
+}
+
+func (s *spyIndexStore) ListTaskNamesByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error) {
+	s.indexLimits = append(s.indexLimits, limit)
+	return s.Store.ListTaskNamesByGateway(ctx, atespace, gateway, limit)
+}
+
+// TestDeleteWorkspaceAndGateway_UseIndexWithoutFullScan verifies that
+// DeleteWorkspace and DeleteGateway check for bound tasks via indexed task-name
+// queries with limit=1 and never fall back to a paginated ListTasks scan.
+func TestDeleteWorkspaceAndGateway_UseIndexWithoutFullScan(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.NewStore()
+	spy := &spyIndexStore{Store: mem}
+	sub := substratetest.NewServer(t)
+	srv := server.NewServer(spy, newTestTaskManager(sub))
+
+	if err := mem.SaveWorkspace(ctx, &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "ws"},
+		Spec:     &v1alpha1.WorkspaceSpec{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.SaveGateway(ctx, &v1alpha1.Gateway{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "gw"},
+		Spec:     &v1alpha1.GatewaySpec{},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := mem.SaveTask(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Atespace: "default", Name: "t-bound"},
+		Spec: &v1alpha1.TaskSpec{
+			Workspace: &v1alpha1.WorkspaceRef{Name: "ws"},
+			Gateway:   &v1alpha1.GatewayRef{Name: "gw"},
+		},
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	createFailed("task-suspend")
-	task, err := srv.SuspendTask(ctx, &v1alpha1.SuspendTaskRequest{Name: "task-suspend"})
-	if err != nil {
-		t.Fatalf("SuspendTask: %v", err)
+	if _, err := srv.DeleteWorkspace(ctx, &v1alpha1.DeleteWorkspaceRequest{Name: "ws"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("DeleteWorkspace with bound task = %v, want FailedPrecondition", err)
 	}
-	if task.GetStatus().GetPhase() != "Suspended" {
-		t.Errorf("phase after SuspendTask = %q, want Suspended", task.GetStatus().GetPhase())
+	if _, err := srv.DeleteGateway(ctx, &v1alpha1.DeleteGatewayRequest{Name: "gw"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("DeleteGateway with bound task = %v, want FailedPrecondition", err)
 	}
-
-	createFailed("task-resume")
-	task, err = srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task-resume"})
-	if err != nil {
-		t.Fatalf("ResumeTask: %v", err)
+	if spy.listTasksCalls != 0 {
+		t.Fatalf("ListTasks called %d times, want 0", spy.listTasksCalls)
 	}
-	if task.GetStatus().GetPhase() != "Running" {
-		t.Errorf("phase after ResumeTask = %q, want Running", task.GetStatus().GetPhase())
+	if !slices.Equal(spy.indexLimits, []int64{1, 1}) {
+		t.Fatalf("indexed lookup limits = %v, want [1 1]", spy.indexLimits)
 	}
 }

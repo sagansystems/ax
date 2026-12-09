@@ -58,7 +58,7 @@ func TestServerReadyzHTTP(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := server.NewServer(memory.NewStore(), newTestReconciler(substratetest.NewServer(t)), server.Options{
+			srv := server.NewServer(memory.NewStore(), newTestTaskManager(substratetest.NewServer(t)), server.Options{
 				Ready:        tt.ready,
 				ReadyTimeout: 50 * time.Millisecond,
 			})

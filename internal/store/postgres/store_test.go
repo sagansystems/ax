@@ -19,10 +19,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/ax/internal/store"
 	"github.com/google/ax/pkg/apis/v1alpha1"
+	"github.com/jackc/pgx/v5"
 )
 
 // testURL returns the database URL from $AX_TEST_POSTGRES_URL, skipping the
@@ -44,7 +48,7 @@ func openTest(t *testing.T, opts Options) *Store {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, models, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `TRUNCATE tasks, workspaces, gateways, models, locks`); err != nil {
 		t.Fatalf("truncating tables: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
@@ -54,7 +58,7 @@ func openTest(t *testing.T, opts Options) *Store {
 func TestCreateSchemaConcurrent(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := context.Background()
-	if _, err := s.pool.Exec(ctx, `DROP TABLE tasks, workspaces, models, locks`); err != nil {
+	if _, err := s.pool.Exec(ctx, `DROP TABLE tasks, workspaces, gateways, models, locks`); err != nil {
 		t.Fatal(err)
 	}
 	// Simulate several replicas starting at once.
@@ -72,9 +76,24 @@ func TestCreateSchemaConcurrent(t *testing.T) {
 	}
 }
 
+func TestDeleteModel(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := context.Background()
+	if err := s.SaveModel(ctx, &v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: "m"}}); err != nil {
+		t.Fatalf("SaveModel: %v", err)
+	}
+	if err := s.DeleteModel(ctx, "default", "m"); err != nil {
+		t.Fatalf("DeleteModel: %v", err)
+	}
+	if err := s.DeleteModel(ctx, "default", "m"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteModel(missing) = %v, want ErrNotFound", err)
+	}
+}
+
 // TestListNewestFirst checks that lists are ordered by most recent save, as
-// they were with Redis: re-saving a resource moves it to the front, and a
-// status update does not.
+// they were with Redis: re-saving a workspace, gateway, or model moves it to
+// the front. Tasks are immutable, so re-saving one (to set or clear
+// delete_time) keeps its position, as does a status update.
 func TestListNewestFirst(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := context.Background()
@@ -90,7 +109,7 @@ func TestListNewestFirst(t *testing.T) {
 	save("a", "a3")
 	save("b", "b1")
 	save("a", "a1")
-	if err := s.UpdateTaskStatus(ctx, "a", "a2", &v1alpha1.TaskStatus{Phase: v1alpha1.PhaseFailed}); err != nil {
+	if err := s.UpdateTaskStatus(ctx, "a", "a2", &v1alpha1.TaskStatus{State: v1alpha1.TaskState_TASK_STATE_SUSPENDED}); err != nil {
 		t.Fatalf("UpdateTaskStatus: %v", err)
 	}
 
@@ -108,18 +127,35 @@ func TestListNewestFirst(t *testing.T) {
 			t.Errorf("ListTasks(%q, %d, %d) = %v, want %v", atespace, limit, offset, got, want)
 		}
 	}
-	check("a", 10, 0, "a/a1", "a/a3", "a/a2")
-	check("*", 10, 0, "a/a1", "b/b1", "a/a3", "a/a2")
-	check("*", 2, 2, "a/a3", "a/a2")
-	check("a", 1, 1, "a/a3")
+	check("a", 10, 0, "a/a3", "a/a2", "a/a1")
+	check("*", 10, 0, "b/b1", "a/a3", "a/a2", "a/a1")
+	check("*", 2, 2, "a/a2", "a/a1")
+	check("a", 1, 1, "a/a2")
 
 	for _, w := range []string{"w1", "w2"} {
 		if err := s.SaveWorkspace(ctx, &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: w}}); err != nil {
 			t.Fatalf("SaveWorkspace: %v", err)
 		}
 	}
-	if list, err := s.ListWorkspaces(ctx, "*"); err != nil || len(list) != 2 || list[0].GetMetadata().GetName() != "w2" {
+	if list, err := s.ListWorkspaces(ctx, "*", 50, 0); err != nil || len(list) != 2 || list[0].GetMetadata().GetName() != "w2" {
 		t.Errorf("ListWorkspaces = %v, %v; want w2 first", list, err)
+	}
+	if page, err := s.ListWorkspaces(ctx, "*", 1, 1); err != nil || len(page) != 1 || page[0].GetMetadata().GetName() != "w1" {
+		t.Errorf("ListWorkspaces(limit=1, offset=1) = %v, %v; want [w1]", page, err)
+	}
+	if err := s.SaveWorkspace(ctx, &v1alpha1.Workspace{Metadata: &v1alpha1.ObjectMeta{Name: "w1"}}); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+	if list, err := s.ListWorkspaces(ctx, "*", 50, 0); err != nil || len(list) != 2 || list[0].GetMetadata().GetName() != "w1" {
+		t.Errorf("ListWorkspaces after re-saving w1 = %v, %v; want w1 first", list, err)
+	}
+	for _, g := range []string{"g1", "g2"} {
+		if err := s.SaveGateway(ctx, &v1alpha1.Gateway{Metadata: &v1alpha1.ObjectMeta{Name: g}}); err != nil {
+			t.Fatalf("SaveGateway: %v", err)
+		}
+	}
+	if list, err := s.ListGateways(ctx, "*"); err != nil || len(list) != 2 || list[0].GetMetadata().GetName() != "g2" {
+		t.Errorf("ListGateways = %v, %v; want g2 first", list, err)
 	}
 	for _, m := range []string{"m1", "m2"} {
 		if err := s.SaveModel(ctx, &v1alpha1.Model{Metadata: &v1alpha1.ObjectMeta{Name: m}}); err != nil {
@@ -128,6 +164,44 @@ func TestListNewestFirst(t *testing.T) {
 	}
 	if list, err := s.ListModels(ctx, "*"); err != nil || len(list) != 2 || list[0].GetMetadata().GetName() != "m2" {
 		t.Errorf("ListModels = %v, %v; want m2 first", list, err)
+	}
+}
+
+func TestUpdateWorkspaceStatus(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if err := s.UpdateWorkspaceStatus(ctx, "default", "missing", &v1alpha1.WorkspaceStatus{Phase: v1alpha1.WorkspacePhaseReady}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateWorkspaceStatus(missing) = %v, want ErrNotFound", err)
+	}
+
+	if err := s.SaveWorkspace(ctx, &v1alpha1.Workspace{
+		Metadata: &v1alpha1.ObjectMeta{Name: "ws-1", Atespace: "default"},
+	}); err != nil {
+		t.Fatalf("SaveWorkspace: %v", err)
+	}
+
+	st := &v1alpha1.WorkspaceStatus{
+		Phase:          v1alpha1.WorkspacePhaseFailed,
+		LastSetupError: "clone failed",
+		Conditions: []*v1alpha1.Condition{{
+			Type:   v1alpha1.WorkspaceConditionSetupComplete,
+			Status: "False",
+			Reason: v1alpha1.WorkspaceReasonSetupFailed,
+		}},
+	}
+	if err := s.UpdateWorkspaceStatus(ctx, "default", "ws-1", st); err != nil {
+		t.Fatalf("UpdateWorkspaceStatus: %v", err)
+	}
+
+	got, err := s.GetWorkspace(ctx, "default", "ws-1")
+	if err != nil {
+		t.Fatalf("GetWorkspace: %v", err)
+	}
+	if got.GetStatus().GetPhase() != v1alpha1.WorkspacePhaseFailed ||
+		got.GetStatus().GetLastSetupError() != "clone failed" ||
+		len(got.GetStatus().GetConditions()) != 1 {
+		t.Fatalf("GetWorkspace(ws-1) status = %+v, want Failed / clone failed / 1 condition", got.GetStatus())
 	}
 }
 
@@ -228,4 +302,236 @@ func TestRestartKeepsTasksAndReleasesLocks(t *testing.T) {
 		t.Fatalf("Lock after restart: %v", err)
 	}
 	unlock()
+}
+
+func TestSharedRLockAndExclusiveLock(t *testing.T) {
+	ttl := 300 * time.Millisecond
+	s := openTest(t, Options{LockTTL: ttl, LockRetryInterval: 20 * time.Millisecond})
+	ctx := t.Context()
+
+	// Multiple shared RLock holders coexist and renew independently past ttl.
+	rUnlock1, err := s.RLock(ctx, "workspace", "default", "ws-rw")
+	if err != nil {
+		t.Fatalf("first RLock: %v", err)
+	}
+	rUnlock2, err := s.RLock(ctx, "workspace", "default", "ws-rw")
+	if err != nil {
+		t.Fatalf("second RLock: %v", err)
+	}
+
+	// Exclusive Lock must wait across multiple renewal intervals while RLock is held.
+	waitCtx, cancel := context.WithTimeout(ctx, 2*ttl)
+	defer cancel()
+	if _, err := s.Lock(waitCtx, "workspace", "default", "ws-rw"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Lock while RLock held = %v, want DeadlineExceeded", err)
+	}
+
+	// Releasing only one of the two shared locks keeps exclusive Lock blocked.
+	rUnlock1()
+	shortCtx, cancel2 := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel2()
+	if _, err := s.Lock(shortCtx, "workspace", "default", "ws-rw"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Lock with one RLock remaining = %v, want DeadlineExceeded", err)
+	}
+
+	// Releasing the last RLock unblocks exclusive Lock, which in turn blocks RLock.
+	rUnlock2()
+	wUnlock, err := s.Lock(ctx, "workspace", "default", "ws-rw")
+	if err != nil {
+		t.Fatalf("Lock after all RLock released: %v", err)
+	}
+	shortCtx2, cancel3 := context.WithTimeout(ctx, 80*time.Millisecond)
+	defer cancel3()
+	if _, err := s.RLock(shortCtx2, "workspace", "default", "ws-rw"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("RLock while exclusive Lock held = %v, want DeadlineExceeded", err)
+	}
+	wUnlock()
+}
+
+func TestSchemaUpgradesLegacySingleColumnLocksPK(t *testing.T) {
+	s := openTest(t, Options{LockTTL: time.Second, LockRetryInterval: 20 * time.Millisecond})
+	ctx := t.Context()
+
+	// Recreate the pre-RLock locks schema (single-column PRIMARY KEY on key, no mode).
+	if _, err := s.pool.Exec(ctx, `
+		DROP TABLE locks;
+		CREATE TABLE locks (
+			key        text        PRIMARY KEY,
+			token      text        NOT NULL,
+			expires_at timestamptz NOT NULL
+		);
+	`); err != nil {
+		t.Fatalf("recreating legacy locks table: %v", err)
+	}
+	if err := createSchema(ctx, s.pool); err != nil {
+		t.Fatalf("createSchema upgrade: %v", err)
+	}
+
+	u1, err := s.RLock(ctx, "workspace", "default", "upgraded")
+	if err != nil {
+		t.Fatalf("first RLock after upgrade: %v", err)
+	}
+	defer u1()
+	u2, err := s.RLock(ctx, "workspace", "default", "upgraded")
+	if err != nil {
+		t.Fatalf("second RLock after upgrade: %v", err)
+	}
+	defer u2()
+}
+
+// The locks primary key upgrade looks only at our locks table, not one of the
+// same name in another schema.
+func TestSchemaUpgradeIgnoresLocksInOtherSchemas(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if _, err := s.pool.Exec(ctx, `
+		DROP SCHEMA IF EXISTS ax_test_other CASCADE;
+		CREATE SCHEMA ax_test_other;
+		CREATE TABLE ax_test_other.locks (key text PRIMARY KEY);
+	`); err != nil {
+		t.Fatalf("creating a legacy locks table in another schema: %v", err)
+	}
+	t.Cleanup(func() { _, _ = s.pool.Exec(context.Background(), `DROP SCHEMA ax_test_other CASCADE`) })
+
+	primaryKey := func(table string) (oid uint32, columns int16) {
+		t.Helper()
+		if err := s.pool.QueryRow(ctx,
+			`SELECT indexrelid::oid, indnatts FROM pg_index WHERE indrelid = $1::regclass AND indisprimary`, table,
+		).Scan(&oid, &columns); err != nil {
+			t.Fatalf("reading primary key of %s: %v", table, err)
+		}
+		return oid, columns
+	}
+	before, _ := primaryKey("locks")
+	if err := createSchema(ctx, s.pool); err != nil {
+		t.Fatalf("createSchema: %v", err)
+	}
+	if after, columns := primaryKey("locks"); after != before || columns != 2 {
+		t.Errorf("locks primary key = index %d on %d columns, want index %d (unchanged) on 2", after, columns, before)
+	}
+	if _, columns := primaryKey("ax_test_other.locks"); columns != 1 {
+		t.Errorf("ax_test_other.locks primary key has %d columns, want 1 (untouched)", columns)
+	}
+}
+
+func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if err := s.SaveTask(ctx, &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "t-unspec", Atespace: "default"},
+	}); err != nil {
+		t.Fatalf("SaveTask: %v", err)
+	}
+	got, err := s.GetTask(ctx, "default", "t-unspec")
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.GetStatus().GetState() != v1alpha1.TaskState_TASK_STATE_UNSPECIFIED {
+		t.Fatalf("stored state = %v, want UNSPECIFIED", got.GetStatus().GetState())
+	}
+}
+
+func TestListTaskNamesByWorkspaceAndGateway(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	tasks := []*v1alpha1.Task{
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "ns1", Name: "t1"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "ws-1"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "ns1", Name: "t2"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "ws-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "ns2", Name: "t3"},
+			Spec: &v1alpha1.TaskSpec{
+				Workspace: &v1alpha1.WorkspaceRef{Name: "ws-1"},
+				Gateway:   &v1alpha1.GatewayRef{Name: "gw-1"},
+			},
+		},
+		{
+			Metadata: &v1alpha1.ObjectMeta{Atespace: "ns1", Name: "t-unbound"},
+			Spec:     &v1alpha1.TaskSpec{},
+		},
+	}
+	for _, task := range tasks {
+		if err := s.SaveTask(ctx, task); err != nil {
+			t.Fatalf("SaveTask(%s): %v", task.Metadata.Name, err)
+		}
+	}
+
+	// Newest first within ns1, no limit.
+	got, err := s.ListTaskNamesByWorkspace(ctx, "ns1", "ws-1", 0)
+	if err != nil || !slices.Equal(got, []string{"t2", "t1"}) {
+		t.Fatalf("ListTaskNamesByWorkspace(ns1, ws-1, 0) = %v, %v; want [t2 t1]", got, err)
+	}
+
+	// limit=1 returns the newest matching task.
+	got, err = s.ListTaskNamesByWorkspace(ctx, "ns1", "ws-1", 1)
+	if err != nil || !slices.Equal(got, []string{"t2"}) {
+		t.Fatalf("ListTaskNamesByWorkspace(ns1, ws-1, 1) = %v, %v; want [t2]", got, err)
+	}
+
+	// Gateway index isolates by atespace.
+	got, err = s.ListTaskNamesByGateway(ctx, "ns1", "gw-1", 0)
+	if err != nil || !slices.Equal(got, []string{"t1"}) {
+		t.Fatalf("ListTaskNamesByGateway(ns1, gw-1, 0) = %v, %v; want [t1]", got, err)
+	}
+
+	// Empty target returns no results.
+	got, err = s.ListTaskNamesByWorkspace(ctx, "ns1", "", 0)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("ListTaskNamesByWorkspace(empty) = %v, %v; want empty", got, err)
+	}
+
+	// Delete removes the task from index results.
+	if err := s.DeleteTask(ctx, "ns1", "t1"); err != nil {
+		t.Fatalf("DeleteTask: %v", err)
+	}
+	got, err = s.ListTaskNamesByGateway(ctx, "ns1", "gw-1", 0)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("ListTaskNamesByGateway after delete = %v, %v; want empty", got, err)
+	}
+
+	// Verify the Postgres query planner uses both task binding indexes.
+	for _, tc := range []struct {
+		indexName string
+		jsonPath  string
+	}{
+		{"tasks_workspace_idx", "spec,workspace,name"},
+		{"tasks_gateway_idx", "spec,gateway,name"},
+	} {
+		err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+				return err
+			}
+			rows, err := tx.Query(ctx,
+				fmt.Sprintf(`EXPLAIN SELECT name FROM tasks WHERE atespace = $1 AND (data #>> '{%s}') = $2 ORDER BY saved_at DESC, name LIMIT 1`, tc.jsonPath),
+				"ns1", "ws-1")
+			if err != nil {
+				return err
+			}
+			planLines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				return err
+			}
+			plan := strings.Join(planLines, "\n")
+			if !strings.Contains(plan, tc.indexName) {
+				return fmt.Errorf("expected query plan to use %s, got:\n%s", tc.indexName, plan)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 }

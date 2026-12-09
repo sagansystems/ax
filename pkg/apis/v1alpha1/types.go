@@ -17,9 +17,7 @@ package v1alpha1
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,35 +32,10 @@ const (
 	KindTask      = "Task"
 	KindWorkspace = "Workspace"
 	KindModel     = "Model"
+	KindGateway   = "Gateway"
 
-	DefaultTaskImage       = "gcr.io/ax-substrate/ate-images/ax-task-runner"
+	DefaultAtespace        = "default"
 	DefaultSystemNamespace = "ax-system"
-
-	// PhasePending marks a task whose actor has not been provisioned yet, for
-	// example because Substrate was unavailable. Retrying the operation can
-	// still succeed.
-	PhasePending = "Pending"
-	// PhaseFailed marks a task that AX could not provision or operate, or whose
-	// actor crashed or disappeared.
-	PhaseFailed = "Failed"
-	// PhaseTerminating marks a task whose deletion has been requested and whose
-	// actor is being torn down. The record disappears once cleanup completes.
-	PhaseTerminating = "Terminating"
-
-	// The phases below follow from the state of the task's actor on Agent
-	// Substrate. They are never stored.
-
-	// PhaseRunning marks a task whose actor is running.
-	PhaseRunning = "Running"
-	// PhaseResuming marks a task whose actor is being resumed.
-	PhaseResuming = "Resuming"
-	// PhaseSuspending marks a task whose actor is being suspended.
-	PhaseSuspending = "Suspending"
-	// PhaseSuspended marks a task whose actor is suspended.
-	PhaseSuspended = "Suspended"
-	// PhaseUnknown marks a task whose actor could not be read, or is in a state
-	// AX does not recognize.
-	PhaseUnknown = "Unknown"
 )
 
 // Condition types reported on Task status.
@@ -75,14 +48,11 @@ const (
 	ConditionWorkspaceReady = "WorkspaceReady"
 )
 
-// TODO(jbd): ReasonAtespaceCreationFailed, ReasonSubstrateUnavailable,
-// ReasonActorNotFound, ReasonActorCreationFailed, ReasonActorResumeFailed
-// are invalid states. These should be returned as errors, shouldn't be
-// leaking as state.
+// TODO(jbd): ReasonAtespaceCreationFailed, ReasonActorNotFound,
+// ReasonActorCreationFailed, ReasonActorResumeFailed are invalid states.
+// These should be returned as errors, shouldn't be leaking as state.
 
-// Condition reasons. A Ready condition that is False because the actor is
-// not running (for example while it is suspended) uses the task's phase as its
-// reason instead.
+// Condition reasons reported on Ready and WorkspaceReady conditions.
 const (
 	// ReasonTaskRunning: Ready is True; the actor is running and the workspace
 	// is set up.
@@ -90,26 +60,25 @@ const (
 	// ReasonWorkspaceInitializing: Ready is False; the actor is running but
 	// the workspace is still being set up.
 	ReasonWorkspaceInitializing = "WorkspaceInitializing"
-	// ReasonSubstrateUnavailable: Agent Substrate could not be reached. Ready
-	// is False with phase Pending while provisioning, or Unknown with phase
-	// Unknown while reading the actor.
-	ReasonSubstrateUnavailable = "SubstrateUnavailable"
 	// ReasonActorNotFound: Ready is False; the task's actor was removed
 	// outside AX.
 	ReasonActorNotFound = "ActorNotFound"
-	// ReasonAtespaceCreationFailed: Ready is False; the atespace could not be
-	// created on Agent Substrate.
+
+	// Reasons reported on a Workspace's SetupComplete and SnapshotReady
+	// conditions: the step of preparing the Workspace that failed.
 	ReasonAtespaceCreationFailed = "AtespaceCreationFailed"
-	// ReasonInvalidResources: Ready is False; spec.resources is invalid.
-	ReasonInvalidResources = "InvalidResources"
-	// ReasonTemplateCreationFailed: Ready is False; Agent Substrate rejected
-	// the task's ActorTemplate, for example because of its image.
 	ReasonTemplateCreationFailed = "TemplateCreationFailed"
-	// ReasonActorCreationFailed: Ready is False; the actor could not be
-	// created.
-	ReasonActorCreationFailed = "ActorCreationFailed"
-	// ReasonActorResumeFailed: Ready is False; the actor could not be resumed.
-	ReasonActorResumeFailed = "ActorResumeFailed"
+	ReasonActorCreationFailed    = "ActorCreationFailed"
+	ReasonGatewayBindingFailed   = "GatewayBindingFailed"
+	ReasonActorResumeFailed      = "ActorResumeFailed"
+
+	// Actor lifecycle reasons reported on Ready when the actor is not running.
+	ReasonResuming       = "Resuming"
+	ReasonSuspending     = "Suspending"
+	ReasonSuspended      = "Suspended"
+	ReasonSandboxCrashed = "SandboxCrashed"
+	ReasonTerminating    = "Terminating"
+	ReasonUnknown        = "Unknown"
 
 	// ReasonSetupComplete: WorkspaceReady is True.
 	ReasonSetupComplete = "SetupComplete"
@@ -117,16 +86,58 @@ const (
 	ReasonInitializing = "Initializing"
 )
 
-// IsAXPhase reports whether phase describes the control plane's own work on a
-// task (provisioning it, failing to, or tearing it down) rather than the state
-// of the task's actor. Only these phases are stored; every other phase is read
-// from the actor on Agent Substrate when the task is fetched.
-func IsAXPhase(phase string) bool {
-	switch phase {
-	case PhasePending, PhaseFailed, PhaseTerminating:
-		return true
+// Workspace lifecycle phases, condition types, and condition reasons reported
+// on WorkspaceStatus.
+//
+// In Kubernetes-style conditions, a Condition Type names a check dimension
+// whose Status is "True" (healthy) or "False" (unhealthy), while a Reason is a
+// short machine-readable code explaining why that Condition currently has
+// Status "True" or "False".
+const (
+	WorkspacePhasePreparing = "Preparing"
+	WorkspacePhaseReady     = "Ready"
+	WorkspacePhaseFailed    = "Failed"
+
+	// WorkspaceConditionSetupComplete has Status "True" once the temporary setup
+	// actor finishes executing spec.setup inside /workspace, or Status "False"
+	// while setup is pending or after setup fails.
+	WorkspaceConditionSetupComplete = "SetupComplete"
+	// WorkspaceConditionSnapshotReady has Status "True" when the Workspace's
+	// default snapshot Tag is COMPLETED on Substrate, or Status "False" when
+	// pre-warming is still running or failed.
+	WorkspaceConditionSnapshotReady = "SnapshotReady"
+
+	WorkspaceReasonPreparing         = "Preparing"
+	WorkspaceReasonSetupComplete     = "SetupComplete"
+	WorkspaceReasonSnapshotReady     = "SnapshotReady"
+	WorkspaceReasonSetupFailed       = "SetupFailed"
+	WorkspaceReasonSnapshotTagFailed = "SnapshotTagFailed"
+)
+
+// FormatTaskState returns a human-readable state label for CLI display. A task
+// with metadata.delete_time set is reported as "Terminating".
+func FormatTaskState(task *Task) string {
+	if task.GetMetadata().GetDeleteTime() != nil {
+		return ReasonTerminating
 	}
-	return false
+	switch task.GetStatus().GetState() {
+	case TaskState_TASK_STATE_RESUMING:
+		return "Resuming"
+	case TaskState_TASK_STATE_RUNNING:
+		return "Running"
+	case TaskState_TASK_STATE_SUSPENDING:
+		return "Suspending"
+	case TaskState_TASK_STATE_SUSPENDED:
+		return "Suspended"
+	case TaskState_TASK_STATE_CRASHED:
+		return "Crashed"
+	case TaskState_TASK_STATE_DELETING:
+		return "Deleting"
+	case TaskState_TASK_STATE_REVERTING:
+		return "Reverting"
+	default:
+		return ReasonUnknown
+	}
 }
 
 // YAML encoding.
@@ -311,6 +322,9 @@ func (w *Workspace) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, 
 func (m *Model) MarshalYAML() (any, error)        { return marshalYAML(m) }
 func (m *Model) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, m, normalizeModel) }
 
+func (g *Gateway) MarshalYAML() (any, error)        { return marshalYAML(g) }
+func (g *Gateway) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, g, nil) }
+
 // Workspace binding.
 //
 // A task binds at most one workspace through spec.workspace.
@@ -320,6 +334,30 @@ func (m *Model) UnmarshalYAML(n *yaml.Node) error { return unmarshalYAML(n, m, n
 // with no workspace gets an empty directory there.
 const DefaultWorkspacePath = "/workspace"
 
+// EgressTrustBundlePath is the file in a task's sandbox that holds the CA
+// certificates to trust for outbound TLS, including the egress gateway's.
+const EgressTrustBundlePath = "/run/ate/egress-trust-bundle/trust-bundle.pem"
+
+// RunnerMountPath is where the runner volume image (Dockerfile.runner-volume)
+// is mounted read-only in a task's container, which runs
+// RunnerMountPath/ax-runner. It is not /ax, because the runner writes its own
+// state there.
+const RunnerMountPath = "/opt/ax"
+
+// The runner's endpoints on its probe port (80), where ax-server pushes work
+// after it resumes an actor that started from a shared ActorTemplate.
+// /readyz?check=workspace then reports the outcome: 503 while the work is
+// pending, 200 once the workspace is ready, and 500 with the reason when setup
+// failed.
+const (
+	// RunnerSetupPath takes a Workspace as YAML and runs its spec.setup. It is
+	// how a temporary workspace setup actor is told what to prepare.
+	RunnerSetupPath = "/runner/v1alpha1/setup"
+	// RunnerTaskPath takes a Task as YAML, followed by its bound Workspace as a
+	// second YAML document when it binds one, and runs the task.
+	RunnerTaskPath = "/runner/v1alpha1/task"
+)
+
 // WorkspacePath returns the task command's working directory: the bound
 // workspace's path when set, otherwise DefaultWorkspacePath.
 func (s *TaskSpec) WorkspacePath() string {
@@ -327,173 +365,4 @@ func (s *TaskSpec) WorkspacePath() string {
 		return p
 	}
 	return DefaultWorkspacePath
-}
-
-// Resource names.
-//
-// A resource's name and atespace become Substrate resource names (the task's
-// actor and ActorTemplate, and the atespace itself), which must be lowercase
-// RFC 1123 labels. Checking them at apply time turns an asynchronous
-// ActorCreationFailed condition into an immediate error.
-
-// MaxNameLength is the longest name or atespace a resource may have.
-const MaxNameLength = 63
-
-var nameRegexp = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
-
-// ValidateName reports whether s can be used as a resource name or atespace: a
-// lowercase RFC 1123 label of at most MaxNameLength characters.
-func ValidateName(s string) error {
-	if s == "" {
-		return errors.New("must not be empty")
-	}
-	if len(s) > MaxNameLength || !nameRegexp.MatchString(s) {
-		return fmt.Errorf("must be a lowercase RFC 1123 label: at most %d lowercase alphanumeric characters or '-', starting and ending with an alphanumeric character", MaxNameLength)
-	}
-	return nil
-}
-
-// ValidateObjectMeta checks a resource's name and, when set, its atespace. An
-// empty atespace is fine here; the API server defaults it.
-func ValidateObjectMeta(meta *ObjectMeta) error {
-	if err := ValidateName(meta.GetName()); err != nil {
-		return fmt.Errorf("metadata.name: invalid value %q: %w", meta.GetName(), err)
-	}
-	if atespace := meta.GetAtespace(); atespace != "" {
-		if err := ValidateName(atespace); err != nil {
-			return fmt.Errorf("metadata.atespace: invalid value %q: %w", atespace, err)
-		}
-	}
-	return nil
-}
-
-// ValidateWorkspace reports the first problem with a workspace that would make
-// it unusable. It is called by the API server before saving.
-func ValidateWorkspace(w *Workspace) error {
-	if err := ValidateObjectMeta(w.GetMetadata()); err != nil {
-		return err
-	}
-	if w.GetSpec() != nil {
-		for i, f := range w.GetSpec().GetFiles() {
-			field := fmt.Sprintf("spec.files[%d]", i)
-			if f == nil || f.GetPath() == "" {
-				return fmt.Errorf("%s: path is required", field)
-			}
-		}
-	}
-	return nil
-}
-
-// ValidateModel reports the first problem with a model that would make it
-// unusable. It is called by the API server before saving.
-func ValidateModel(m *Model) error {
-	return ValidateObjectMeta(m.GetMetadata())
-}
-
-// ValidateTask reports the first problem with a task that would make it
-// impossible to run correctly. It is called by the API server before saving.
-func ValidateTask(t *Task) error {
-	if err := ValidateObjectMeta(t.GetMetadata()); err != nil {
-		return err
-	}
-	spec := t.GetSpec()
-	if ref := spec.GetWorkspace(); ref != nil {
-		if ref.GetName() == "" {
-			return errors.New("spec.workspace: name is required")
-		}
-		if p := ref.GetPath(); p != "" && !strings.HasPrefix(p, "/") {
-			return fmt.Errorf("spec.workspace: path %q must be absolute", p)
-		}
-	}
-	if err := ValidateTaskConfig(spec); err != nil {
-		return err
-	}
-	if err := ValidateDestinations(spec.GetDestinations()); err != nil {
-		return err
-	}
-	if err := ValidateTaskSize(t); err != nil {
-		return err
-	}
-	return ValidateResources(spec.GetResources())
-}
-
-// AlternateBase returns the destination that the egress key name (without
-// .yaml) is an alternate of, and false when the name is not an alternate.
-func AlternateBase(name string) (string, bool) {
-	base, rest, ok := strings.Cut(name, ".")
-	if !ok || base == "" || rest == "" {
-		return "", false
-	}
-	return base, true
-}
-
-// ValidateDestinations checks that every name in alternates is an alternate
-// key name and that no two of them replace the same destination.
-func ValidateDestinations(d *Destinations) error {
-	byBase := make(map[string]string, len(d.GetAlternates()))
-	for _, name := range d.GetAlternates() {
-		base, ok := AlternateBase(name)
-		if !ok {
-			return fmt.Errorf("spec.destinations.alternates: %q is not an alternate key name, want <destination>.<name>", name)
-		}
-		if prev, dup := byBase[base]; dup && prev != name {
-			return fmt.Errorf("spec.destinations.alternates: %q and %q are both alternates of %q, name at most one", prev, name, base)
-		}
-		byBase[base] = name
-	}
-	return nil
-}
-
-// MaxEnvValueSize is the longest environment variable value Substrate accepts
-// (EnvVar.value in ateapi.proto caps it at 32,768 characters). It is applied
-// to the byte length, which is never less than the character count.
-const MaxEnvValueSize = 32 << 10
-
-// MaxTaskYAMLSize is the largest a task's launch configuration may be once
-// encoded as YAML, the form in which it reaches the runner through the
-// AX_TASK_YAML environment variable. It keeps 1 KiB of MaxEnvValueSize in
-// reserve for the fields the control plane fills in after validation, such as
-// metadata.atespace and metadata.createTime.
-const MaxTaskYAMLSize = MaxEnvValueSize - 1<<10
-
-// MaxTaskConfigSize is the largest spec.config a task may have, measured as
-// its JSON encoding. The config travels inside AX_TASK_YAML, so it must fit
-// within MaxTaskYAMLSize together with the rest of the spec; this limit leaves
-// room for that and gives a more specific error than ValidateTaskSize. The
-// config's YAML encoding can be somewhat larger than its JSON encoding, so a
-// config near this limit can still be rejected by ValidateTaskSize.
-const MaxTaskConfigSize = 16 << 10
-
-// ValidateTaskSize checks that the task's launch configuration, encoded as the
-// control plane encodes it for AX_TASK_YAML, fits within MaxTaskYAMLSize.
-// Larger tasks would be rejected by Substrate when their template is created.
-func ValidateTaskSize(t *Task) error {
-	launch := proto.Clone(t).(*Task)
-	launch.Status = nil
-	data, err := yaml.Marshal(launch)
-	if err != nil {
-		return fmt.Errorf("encoding task: %w", err)
-	}
-	if len(data) > MaxTaskYAMLSize {
-		return fmt.Errorf("task: encoded launch configuration is %d bytes, which exceeds the limit of %d bytes", len(data), MaxTaskYAMLSize)
-	}
-	return nil
-}
-
-// ValidateTaskConfig checks that spec.config fits within MaxTaskConfigSize.
-// The config is otherwise opaque: its schema belongs to the runner, and AX does
-// not interpret it.
-func ValidateTaskConfig(spec *TaskSpec) error {
-	config := spec.GetConfig()
-	if config == nil {
-		return nil
-	}
-	data, err := protoMarshal.Marshal(config)
-	if err != nil {
-		return fmt.Errorf("spec.config: %w", err)
-	}
-	if len(data) > MaxTaskConfigSize {
-		return fmt.Errorf("spec.config: %d bytes exceeds the limit of %d bytes", len(data), MaxTaskConfigSize)
-	}
-	return nil
 }

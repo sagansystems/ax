@@ -4,7 +4,7 @@
 
 Storing millions of short-lived tasks as Kubernetes CRDs pushes etcd past its comfort zone (single-digit GB storage limits, write-rate bottlenecks, control plane degradation). AX stores its state in PostgreSQL and reconciles directly with Agent Substrate under fine-grained distributed locks.
 
-PostgreSQL holds resources as protojson documents alongside the leases that back AX's distributed locks. Lock waiters poll; nothing depends on `LISTEN/NOTIFY`, so any connection pooler works. `ax-server` creates any missing tables when it starts; there are no versioned migrations yet. The bundled manifest runs a single-instance StatefulSet with a persistent volume; any reachable PostgreSQL works. Storage sits behind the `store.Store` and `lock.Locker` interfaces. The store holds only what AX owns: specs, metadata, and the parts of a task's status that describe AX's own work (`Pending`, `Failed`, `Terminating`, the task ID, workspace setup). Everything that belongs to the task's actor (its phase while provisioned, `actor`, `workerIP`, and the `Ready` condition) is read from Agent Substrate whenever a task is fetched or listed, so AX never keeps a copy that can drift from the actor. The split lives in a few helpers in `internal/server/server.go` (`getTask`, `listTasks`, `saveTask`, `updateTask`, `deleteTask`), so storage implementations never need to know about Substrate.
+PostgreSQL holds resources as protojson documents alongside the leases that back AX's distributed locks. Lock waiters poll; nothing depends on `LISTEN/NOTIFY`, so any connection pooler works. `ax-server` creates any missing tables when it starts; there are no versioned migrations yet. The bundled manifest runs a single-instance StatefulSet with a persistent volume; any reachable PostgreSQL works. Storage sits behind the `store.Store` and `lock.Locker` interfaces. The store holds only what AX owns: specs, metadata (`uid`, `deleteTime`), and the parts of a task's status that describe AX's own work (`ateTemplate`, workspace setup). Everything that belongs to the task's actor (its state, `actor`, and the `Ready` condition) is read from Agent Substrate whenever a task is fetched or listed, so AX never keeps a copy that can drift from the actor. The split lives in a few helpers in `internal/server/server.go` (`getStoredTask`, `getTask`, `listTasks`, `saveTask`, `updateTask`, `deleteTask`), so storage implementations never need to know about Substrate.
 
 ```
                       ax apply -f task.yaml
@@ -23,13 +23,16 @@ PostgreSQL holds resources as protojson documents alongside the leases that back
                                         └───────────────────────────────┘
 ```
 
+The actor's UID (`status.actorUid`) is also read live and excluded from store
+writes. It identifies the current actor for correlation with Substrate telemetry.
+
 ## Components
 
 | Binary | Role |
 |---|---|
 | `ax` | Developer CLI. Applies manifests, inspects resources, tunnels to the cluster. |
 | `ax-server` | Direct-execution gRPC API on port 8080. Validates manifests, manages distributed locks, reconciles directly with Agent Substrate, and persists state to PostgreSQL. |
-| `ax-task-runner` | Entrypoint inside every task container. Bootstraps the workspace, serves metadata, and runs the agent command. A thin wrapper over the `runner` package, which custom images can embed directly. |
+| `ax-runner` | Entrypoint inside every task container. Bootstraps the workspace, serves metadata, and runs the agent command. A thin wrapper over the `runner` package, which custom images can embed directly. |
 
 ## API reference
 
@@ -51,9 +54,19 @@ The control plane exposes the `ax.v1alpha1.AX` gRPC service. Health checks are p
 | RPC | Description |
 |---|---|
 | `GetWorkspace` | Get a workspace by atespace and name. |
-| `ListWorkspaces` | List workspaces in an atespace. |
-| `UpdateWorkspace` | Create or update a workspace. |
-| `DeleteWorkspace` | Delete a workspace. |
+| `ListWorkspaces` | List workspaces in an atespace, with pagination. |
+| `CreateWorkspace` | Create a workspace (workspaces are immutable once created; re-applying an identical spec is idempotent). |
+| `DeleteWorkspace` | Delete a workspace (refused while a task binds it). |
+
+**Gateways**
+
+| RPC | Description |
+|---|---|
+| `GetGateway` | Get a gateway by atespace and name. |
+| `ListGateways` | List gateways in an atespace. |
+| `CreateGateway` | Create a gateway (fails if it already exists). |
+| `UpdateGateway` | Update a gateway (fails if it does not exist). |
+| `DeleteGateway` | Delete a gateway (refused while a task binds it). |
 
 **Models**
 

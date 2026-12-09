@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1005,6 +1006,101 @@ func TestServer_UpdateGatewayUndoesRefusalAfterDeadline(t *testing.T) {
 	}
 	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "a.example.com" {
 		t.Errorf("stored gateway after a refusal past the deadline = %v, want a.example.com", gw)
+	}
+}
+
+// stallGetTaskStore blocks GetTask, once stall is set, until release is closed,
+// and reports each task it blocks on started.
+type stallGetTaskStore struct {
+	store.Store
+	stall   atomic.Bool
+	started chan string
+	release chan struct{}
+}
+
+func (s *stallGetTaskStore) GetTask(ctx context.Context, atespace, name string) (*v1alpha1.Task, error) {
+	if s.stall.Load() {
+		s.started <- name
+		<-s.release
+	}
+	return s.Store.GetTask(ctx, atespace, name)
+}
+
+// A task waiting behind stalled updates for a free slot gives up its lock
+// within the per-task budget, so its own lifecycle calls are not blocked.
+func TestServer_UpdateGatewayReleasesLockWaitingForSlot(t *testing.T) {
+	ctx := context.Background()
+	st := &stallGetTaskStore{Store: memory.NewStore(), started: make(chan string, 16), release: make(chan struct{})}
+	sub := substratetest.NewServer(t)
+	locker := lock.NewMemoryLocker()
+	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{Locker: locker, GatewayTaskLockTimeout: 300 * time.Millisecond})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	tasks := map[string]bool{}
+	for i := range 9 {
+		name := fmt.Sprintf("task-%d", i)
+		tasks[name] = true
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+	}
+
+	st.stall.Store(true)
+	done := make(chan error, 1)
+	go func() {
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+		done <- err
+	}()
+	for range 8 {
+		select {
+		case name := <-st.started:
+			delete(tasks, name)
+		case <-time.After(5 * time.Second):
+			t.Fatal("fewer than 8 tasks reached the store")
+		}
+	}
+	var waiting string
+	for name := range tasks {
+		waiting = name
+	}
+	// Wait until UpdateGateway holds the waiting task's lock.
+	for held := false; !held; {
+		tryCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+		unlock, err := locker.Lock(tryCtx, "task", "default", waiting)
+		cancel()
+		if err != nil {
+			held = true
+		} else {
+			unlock()
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	unlock, err := locker.Lock(lockCtx, "task", "default", waiting)
+	if err != nil {
+		t.Fatalf("%s stayed locked while it waited for a slot: %v", waiting, err)
+	}
+	unlock()
+	st.stall.Store(false)
+	close(st.release)
+
+	err = <-done
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, fmt.Sprintf("task %q", waiting)) || !strings.Contains(msg, "update slot") {
+		t.Fatalf("UpdateGateway = %v, want Unavailable naming %s's slot wait", err, waiting)
 	}
 }
 

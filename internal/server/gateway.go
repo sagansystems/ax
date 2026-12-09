@@ -193,7 +193,8 @@ func (s *Server) applyGatewayToNamedTasks(ctx context.Context, atespace string, 
 }
 
 // applyGatewayToTask gives gw's rules to the task under its lock, holding a slot
-// of sem while it calls the store and Agent Substrate.
+// of sem while it calls the store and Agent Substrate. Waiting for the lock and
+// the slot together takes at most gatewayTaskLockTimeout.
 func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway, sem chan struct{}) (bool, error) {
 	lockCtx, cancel := context.WithTimeout(ctx, s.gatewayTaskLockTimeout)
 	defer cancel()
@@ -202,10 +203,11 @@ func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName stri
 		return false, fmt.Errorf("waiting for the task's lock: %w", err)
 	}
 	defer unlock()
+	// The wait for a slot shares the lock wait's budget, so a stalled update elsewhere cannot keep this task locked.
 	select {
 	case sem <- struct{}{}:
-	case <-ctx.Done():
-		return false, ctx.Err()
+	case <-lockCtx.Done():
+		return false, fmt.Errorf("waiting for a free update slot: %w", lockCtx.Err())
 	}
 	defer func() { <-sem }()
 	// The task may have been deleted, or recreated with another binding, since it was listed.

@@ -528,6 +528,7 @@ func TestSelectEgressKeys_Alternates(t *testing.T) {
 		"slack.yaml":            slackYAML,
 		"slack.v3-monitor.yaml": slackV3MonitorYAML,
 		"slack.other.yaml":      slackYAML,
+		"00-baseline.open.yaml": githubYAML,
 	}
 	shared := []string{"00-baseline.yaml", "github.yaml", "slack.yaml"}
 
@@ -586,6 +587,18 @@ func TestSelectEgressKeys_Alternates(t *testing.T) {
 			dest:        &v1alpha1.Destinations{Alternates: []string{"slack.v3-monitr"}},
 			wantKeys:    []string{"00-baseline.yaml", "github.yaml"},
 			wantUnknown: []string{"slack.v3-monitr"},
+		},
+		{
+			name:        "missing alternate of the baseline keeps the baseline",
+			dest:        &v1alpha1.Destinations{Alternates: []string{"00-baseline.missing"}},
+			wantKeys:    shared,
+			wantUnknown: []string{"00-baseline.missing"},
+		},
+		{
+			name:        "existing alternate of the baseline never replaces it",
+			dest:        &v1alpha1.Destinations{Allow: []string{"github"}, Alternates: []string{"00-baseline.open"}},
+			wantKeys:    []string{"00-baseline.yaml", "github.yaml"},
+			wantUnknown: []string{"00-baseline.open"},
 		},
 		{
 			name:        "alternate of a destination with no keys",

@@ -164,8 +164,9 @@ func egressRulesFromConfigMap(data map[string]string, dest *v1alpha1.Destination
 // ones. The baseline is always selected. A key whose name has a dot is an
 // alternate of the destination before the dot: it is selected only when
 // dest.alternates names it, and then in place of that destination's key.
-// unknown lists the destinations in allow or deny that have no key and the
-// alternates that are not keys; an unknown alternate still removes its
+// The baseline has no alternates. unknown lists the destinations in allow or
+// deny that have no key, and the alternates that are not keys or are of the
+// baseline; an unknown alternate of another destination still removes that
 // destination's key.
 func selectEgressKeys(data map[string]string, dest *v1alpha1.Destinations) (keys, unknown []string, err error) {
 	if err := v1alpha1.ValidateDestinations(dest); err != nil {
@@ -182,6 +183,10 @@ func selectEgressKeys(data map[string]string, dest *v1alpha1.Destinations) (keys
 	alternates := make(map[string]string, len(dest.GetAlternates()))
 	for _, name := range dest.GetAlternates() {
 		base, _ := v1alpha1.AlternateBase(name)
+		if base == baselineDestination {
+			unknown = append(unknown, name)
+			continue
+		}
 		alternates[base] = name
 	}
 

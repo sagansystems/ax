@@ -95,7 +95,7 @@ A key whose name before `.yaml` contains a dot is an alternate of the destinatio
 
 A task gets an alternate only when `alternates` names it, and the alternate then takes the place of its destination's key. The table above still decides whether the destination is selected at all: `deny: [slack]` removes `slack.yaml` and every `slack.*.yaml`, and with an `allow` list that leaves out `slack`, a named alternate adds nothing. `allow` and `deny` name destinations, so an alternate's name there is unknown.
 
-`ax apply` rejects a name in `alternates` without a dot, and two alternates of the same destination. A named alternate that is not a key sets `EgressPolicyApplied` to `False` with reason `UnknownDestination`, naming it, and the task gets neither that alternate nor its destination's own key.
+`ax apply` rejects a name in `alternates` without a dot, and two alternates of the same destination. A named alternate that is not a key sets `EgressPolicyApplied` to `False` with reason `UnknownDestination`, naming it, and the task gets neither that alternate nor its destination's own key. `00-baseline` has no alternates: naming one is reported the same way, and the baseline is applied as usual.
 
 ax-server re-applies the policy to Running tasks every `--egress-policy-resync-interval`, so a changed ConfigMap reaches them without a restart. Like the rest of the spec, `destinations` cannot change after the task is created.
 

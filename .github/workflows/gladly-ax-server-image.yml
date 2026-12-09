@@ -101,7 +101,8 @@ jobs:
           # Kargo takes only ^[0-9a-f]{8}$ tags, so every other branch gets a prefix
           ax_tag=${ax_commit:0:8}
           if [[ "${GITHUB_REF}" != refs/heads/main ]]; then
-            ax_tag="${GITHUB_REF_NAME//[^A-Za-z0-9_.-]/-}-${ax_tag}"
+            prefix=${GITHUB_REF_NAME//[^A-Za-z0-9_.-]/-}
+            ax_tag="${prefix:0:119}-${ax_tag}"
           fi
           {
             echo "SUBSTRATE_COMMIT=${substrate_commit}"
@@ -122,26 +123,7 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      # Kargo's NewestBuild reads the created annotation first, and ko copies the base image's
-      - name: Build ax-server image
-        id: ko
-        working-directory: ax
-        run: |
-          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
-          export SOURCE_DATE_EPOCH
-          image=$(KO_DOCKER_REPO="${REGISTRY}" ko build \
-            --push="${PUSH}" \
-            --base-import-paths \
-            --platform="${PLATFORMS}" \
-            --tags="${AX_TAG}" \
-            --image-annotation="org.opencontainers.image.created=${AX_CREATED}" \
-            --image-annotation="org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --image-annotation="org.opencontainers.image.revision=${AX_COMMIT}" \
-            --image-annotation="${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
-            ./cmd/ax-server)
-          echo "digest=${image##*@}" >> "$GITHUB_OUTPUT"
-          echo "tag=${AX_TAG}" >> "$GITHUB_OUTPUT"
-
+      # before ax-server: a failed runner volume must leave no new ax-server tag for Kargo
       - name: Build ax-runner
         working-directory: ax
         run: |
@@ -173,6 +155,26 @@ jobs:
             --output "type=image,push=${PUSH}" \
             .
           echo "digest=$(jq -r '."containerimage.digest"' "${metadata}")" >> "$GITHUB_OUTPUT"
+
+      # Kargo's NewestBuild reads the created annotation first, and ko copies the base image's
+      - name: Build ax-server image
+        id: ko
+        working-directory: ax
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          image=$(KO_DOCKER_REPO="${REGISTRY}" ko build \
+            --push="${PUSH}" \
+            --base-import-paths \
+            --platform="${PLATFORMS}" \
+            --tags="${AX_TAG}" \
+            --image-annotation="org.opencontainers.image.created=${AX_CREATED}" \
+            --image-annotation="org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --image-annotation="org.opencontainers.image.revision=${AX_COMMIT}" \
+            --image-annotation="${SUBSTRATE_COMMIT_ANNOTATION}=${SUBSTRATE_COMMIT}" \
+            ./cmd/ax-server)
+          echo "digest=${image##*@}" >> "$GITHUB_OUTPUT"
+          echo "tag=${AX_TAG}" >> "$GITHUB_OUTPUT"
 
       - name: Summarize images
         env:

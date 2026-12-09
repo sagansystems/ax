@@ -17,6 +17,8 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/store"
@@ -110,7 +112,48 @@ func (s *Server) saveGateway(ctx context.Context, gw *v1alpha1.Gateway, create b
 	if err := s.store.SaveGateway(ctx, gw); err != nil {
 		return nil, status.Errorf(codes.Internal, "saving gateway: %v", err)
 	}
+	if !create {
+		if err := s.applyGatewayToRunningTasks(ctx, gw); err != nil {
+			return nil, err
+		}
+	}
 	return gw, nil
+}
+
+// applyGatewayToRunningTasks gives every running task that binds gw its rules.
+// It tries every task, and its error names the ones that failed.
+func (s *Server) applyGatewayToRunningTasks(ctx context.Context, gw *v1alpha1.Gateway) error {
+	atespace, gwName := atespaceOrDefault(gw.Metadata.Atespace), gw.Metadata.Name
+	names, err := s.taskNamesByGateway(ctx, atespace, gwName, 0)
+	if err != nil {
+		return status.Errorf(codes.Internal, "gateway %q saved, but listing the tasks that bind it failed: %v", gwName, err)
+	}
+	var failed []error
+	for _, name := range names {
+		applied, err := s.applyGatewayToTask(ctx, atespace, name, gw)
+		if err != nil {
+			slog.Error("applying gateway to task failed", "atespace", atespace, "gateway", gwName, "task", name, "error", err)
+			failed = append(failed, fmt.Errorf("task %q: %w", name, err))
+			continue
+		}
+		if applied {
+			slog.Info("applied gateway to running task", "atespace", atespace, "gateway", gwName, "task", name)
+		}
+	}
+	if len(failed) > 0 {
+		return status.Errorf(codes.Unavailable, "gateway %q saved, but applying it to %d of %d bound tasks failed; apply it again to retry: %v",
+			gwName, len(failed), len(names), errors.Join(failed...))
+	}
+	return nil
+}
+
+func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
+	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
+	if err != nil {
+		return false, fmt.Errorf("locking task: %w", err)
+	}
+	defer unlock()
+	return s.taskManager.ApplyGatewayIfRunning(ctx, atespace, taskName, gw)
 }
 
 func (s *Server) DeleteGateway(ctx context.Context, req *v1alpha1.DeleteGatewayRequest) (*emptypb.Empty, error) {

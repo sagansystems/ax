@@ -51,6 +51,8 @@ func main() {
 		substratePlaintext   bool
 		routerURL            string
 		runnerVolumeImage    string
+		maxConnAge           time.Duration
+		maxConnAgeGrace      time.Duration
 	)
 
 	flag.StringVar(&listenAddr, "addr", ":8080", "HTTP listen address")
@@ -64,6 +66,8 @@ func main() {
 	flag.BoolVar(&substratePlaintext, "substrate-plaintext", false, "Use insecure plaintext gRPC connection to Substrate")
 	flag.StringVar(&routerURL, "router-url", "https://atenet-router.ate-system.svc.cluster.local:443", "Agent Substrate router (atenet-router) base URL, no trailing slash")
 	flag.StringVar(&runnerVolumeImage, "runner-volume-image", "", "Digest-pinned runner volume image (Dockerfile.runner-volume) to mount read-only into task containers and run the runner from (env: AX_RUNNER_VOLUME_IMAGE)")
+	flag.DurationVar(&maxConnAge, "max-connection-age", 5*time.Minute, "Ask clients to reconnect after a connection is this old, plus or minus 10%, so they spread across replicas. 0 disables")
+	flag.DurationVar(&maxConnAgeGrace, "max-connection-age-grace", time.Minute, "Close a connection this long after --max-connection-age, even with requests still running. 0 waits for them")
 	flag.Parse()
 
 	if envAddr := os.Getenv("ADDR"); envAddr != "" {
@@ -110,6 +114,8 @@ func main() {
 		"store", describeStore(storeURL),
 		"substrateEndpoint", substrateEndpoint,
 		"runnerVolumeImage", runnerVolumeImage,
+		"maxConnectionAge", maxConnAge,
+		"maxConnectionAgeGrace", maxConnAgeGrace,
 	)
 
 	openCtx, openCancel := context.WithTimeout(context.Background(), time.Minute)
@@ -149,6 +155,7 @@ func main() {
 	srv := server.NewServer(backend, manager, server.Options{
 		Locker:           backend,
 		WorkspaceManager: workspaces,
+		Ready:            backend.Ping,
 	})
 
 	httpServer := &http.Server{
@@ -158,6 +165,7 @@ func main() {
 	httpServer.Protocols = new(http.Protocols)
 	httpServer.Protocols.SetHTTP1(true)
 	httpServer.Protocols.SetUnencryptedHTTP2(true)
+	server.ConnectionAge{MaxAge: maxConnAge, Grace: maxConnAgeGrace}.Apply(httpServer)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

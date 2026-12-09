@@ -566,7 +566,7 @@ func (s *Server) findTaskByWorkspace(ctx context.Context, atespace, workspace st
 // findTaskByGateway returns the name of a task in atespace binding gateway,
 // or "" when there is none.
 func (s *Server) findTaskByGateway(ctx context.Context, atespace, gateway string) (string, error) {
-	names, err := s.store.ListTaskNamesByGateway(ctx, atespace, gateway, 1)
+	names, err := s.taskNamesByGateway(ctx, atespace, gateway, 1)
 	if err != nil {
 		return "", status.Errorf(codes.Internal, "listing tasks: %v", err)
 	}
@@ -574,6 +574,12 @@ func (s *Server) findTaskByGateway(ctx context.Context, atespace, gateway string
 		return "", nil
 	}
 	return names[0], nil
+}
+
+// taskNamesByGateway returns up to limit names of tasks in atespace binding
+// gateway, or all of them when limit is 0.
+func (s *Server) taskNamesByGateway(ctx context.Context, atespace, gateway string, limit int64) ([]string, error) {
+	return s.store.ListTaskNamesByGateway(ctx, atespace, gateway, limit)
 }
 
 // saveTask stores task without its Substrate-owned status. task is not modified.

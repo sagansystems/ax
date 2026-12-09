@@ -31,7 +31,9 @@ const (
 	resumeSettleWait = 2 * time.Minute
 
 	hostA = "example.com"
-	hostB = "example.org"
+	// Not example.org: it shares example.com's CDN addresses, and atenet-egress
+	// v1.0.1 fails its upstream TLS with example.com's certificate.
+	hostB = "www.wikipedia.org"
 )
 
 const gatewayHostsManifest = `apiVersion: ax.io/v1alpha1
@@ -113,39 +115,63 @@ func expectUnreachable(t *testing.T, ns, task, url string) string {
 	return last
 }
 
+// expectBecomesUnreachable polls for policyCacheWait until a request to url
+// from the task gets no response, then checks that it stays that way.
+func expectBecomesUnreachable(t *testing.T, ns, task, url string) {
+	t.Helper()
+	start := time.Now()
+	var last string
+	if err := poll(policyCacheWait, time.Second, func() error {
+		if last = egressStatus(t, ns, task, url); gotResponse(last) {
+			return fmt.Errorf("%s", last)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("GET %s from %s still answered %q after %s", url, task, last, policyCacheWait)
+	}
+	t.Logf("GET %s from %s stopped answering after %s", url, task, time.Since(start).Round(time.Second))
+	expectUnreachable(t, ns, task, url)
+}
+
 func (s *suiteEnv) suspendResume(t *testing.T, ns, task string) {
 	t.Helper()
 	s.mustRunAX(t, ns, "suspend", "task", task)
 	s.mustRunAX(t, ns, "resume", "task", task)
 }
 
-// TestE2E_GatewayEditAppliedOnResume verifies that a resume applies the bound
-// Gateway's current rules: an added host is reachable and a removed host is
-// not, while the running task keeps the rules it resumed with.
-func TestE2E_GatewayEditAppliedOnResume(t *testing.T) {
+// TestE2E_GatewayUpdateAppliedToTasks verifies that updating a Gateway changes
+// the rules of a running task that binds it within atenet-egress's policy
+// cache window, without a suspend, and that a suspended task gets the new
+// rules when it resumes.
+func TestE2E_GatewayUpdateAppliedToTasks(t *testing.T) {
 	ns := defaultAtespace
-	gw := uniqueName("gw-resync")
-	task := uniqueName("task-gw-resync")
+	gw := uniqueName("gw-update")
+	running := uniqueName("task-gw-running")
+	parked := uniqueName("task-gw-parked")
 	env.deleteOnCleanup(t, ns, "gateway", gw)
-	env.deleteOnCleanup(t, ns, "task", task)
+	env.deleteOnCleanup(t, ns, "task", running)
+	env.deleteOnCleanup(t, ns, "task", parked)
 	a, b := "https://"+hostA+"/", "https://"+hostB+"/"
 
 	applyGatewayHosts(t, ns, gw, hostA)
-	env.apply(t, ns, renderYAML(t, gatewayTaskManifest, map[string]string{"Task": task, "Gateway": gw, "Atespace": ns}))
-	env.mustRunAX(t, ns, "resume", "task", task)
-	expectReachable(t, ns, task, a, resumeSettleWait)
+	for _, task := range []string{running, parked} {
+		env.apply(t, ns, renderYAML(t, gatewayTaskManifest, map[string]string{"Task": task, "Gateway": gw, "Atespace": ns}))
+		env.mustRunAX(t, ns, "resume", "task", task)
+		expectReachable(t, ns, task, a, resumeSettleWait)
+	}
+	env.mustRunAX(t, ns, "suspend", "task", parked)
 
 	applyGatewayHosts(t, ns, gw, hostA, hostB)
-	expectUnreachable(t, ns, task, b)
-
-	env.suspendResume(t, ns, task)
-	expectReachable(t, ns, task, b, resumeSettleWait)
-	expectReachable(t, ns, task, a, policyCacheWait)
+	expectReachable(t, ns, running, b, policyCacheWait)
+	expectReachable(t, ns, running, a, policyCacheWait)
 
 	applyGatewayHosts(t, ns, gw, hostB)
-	env.suspendResume(t, ns, task)
-	expectReachable(t, ns, task, b, resumeSettleWait)
-	expectUnreachable(t, ns, task, a)
+	expectBecomesUnreachable(t, ns, running, a)
+	expectReachable(t, ns, running, b, policyCacheWait)
+
+	env.mustRunAX(t, ns, "resume", "task", parked)
+	expectReachable(t, ns, parked, b, resumeSettleWait)
+	expectUnreachable(t, ns, parked, a)
 }
 
 // TestE2E_NoGatewayNoEgressAfterResume verifies that a task without a Gateway

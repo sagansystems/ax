@@ -260,6 +260,27 @@ func (m *TaskManager) rebindGateway(ctx context.Context, task *v1alpha1.Task) er
 	return nil
 }
 
+// ApplyGatewayIfRunning gives a running or resuming actor gw's rules and
+// reports whether it did; other actors get them on their next Resume.
+func (m *TaskManager) ApplyGatewayIfRunning(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
+	actor, err := m.client.GetActor(ctx, atespace, taskName)
+	if status.Code(err) == codes.NotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("getting actor: %w", err)
+	}
+	switch actor.GetStatus().GetState() {
+	case ateapipb.ActorState_ACTOR_STATE_RUNNING, ateapipb.ActorState_ACTOR_STATE_RESUMING:
+	default:
+		return false, nil
+	}
+	if err := m.client.ReplaceActorEgressPolicy(ctx, atespace, taskName, gw.GetSpec().GetEgress()); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // Create provisions a new task: it runs ensureSubstrateResources, suspends the
 // task's actor, and then runs bindGateway, so the actor is suspended even when
 // bindGateway fails. A failure to suspend the actor is returned without

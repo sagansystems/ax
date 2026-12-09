@@ -717,9 +717,8 @@ func TestCreateTask_RequiresBoundGateway(t *testing.T) {
 }
 
 // A task gets its gateway's rules before it can run. If Substrate refuses
-// them, the task is not created. Once the task has them, later changes to the
-// gateway do not affect it.
-func TestServer_GatewayRulesAreCopiedOnce(t *testing.T) {
+// them, the task is not created.
+func TestServer_CreateTaskReportsRefusedGatewayRules(t *testing.T) {
 	ctx := context.Background()
 	mem := memory.NewStore()
 	sub := substratetest.NewServer(t)
@@ -735,16 +734,6 @@ func TestServer_GatewayRulesAreCopiedOnce(t *testing.T) {
 			t.Fatalf("SaveGateway: %v", err)
 		}
 	}
-	hostname := func() string {
-		t.Helper()
-		policy, ok := sub.EgressPolicy("default", "task")
-		if !ok {
-			return ""
-		}
-		return policy.GetRules()[0].GetHttps().GetHostnames()[0]
-	}
-	suspend := &v1alpha1.SuspendTaskRequest{Name: "task"}
-	resume := &v1alpha1.ResumeTaskRequest{Name: "task"}
 
 	const substrateMsg = `egress_policy.rules[0].https.hostnames[0]: Invalid value: "a.example.com": refused`
 	refused := substratetest.Errors{CreateEgressPolicy: status.Error(codes.InvalidArgument, substrateMsg)}
@@ -764,29 +753,94 @@ func TestServer_GatewayRulesAreCopiedOnce(t *testing.T) {
 	if _, err := srv.CreateTask(ctx, create); err != nil {
 		t.Fatalf("CreateTask: %v", err)
 	}
+}
 
-	// From then on the task keeps these rules. Editing or deleting the gateway
-	// does not change them or stop a suspend or resume, even when Substrate
-	// would refuse the new rules.
-	sub.SetErrors(refused)
-	saveGateway("b.example.com")
-	if _, err := srv.SuspendTask(ctx, suspend); err != nil {
-		t.Fatalf("SuspendTask after the gateway changed: %v", err)
+func TestServer_UpdateGatewayAppliesToRunningTasks(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	srv := server.NewServer(mem, tm)
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
 	}
-	if _, err := srv.ResumeTask(ctx, resume); err != nil {
-		t.Fatalf("ResumeTask after the gateway changed: %v", err)
+	hostname := func(task string) string {
+		t.Helper()
+		policy, ok := sub.EgressPolicy("default", task)
+		if !ok {
+			return ""
+		}
+		return policy.GetRules()[0].GetHttps().GetHostnames()[0]
 	}
-	if err := mem.DeleteGateway(ctx, "default", "gw"); err != nil {
-		t.Fatalf("DeleteGateway: %v", err)
+	update := func(hostname string) error {
+		_, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway(hostname)})
+		return err
 	}
-	if _, err := srv.SuspendTask(ctx, suspend); err != nil {
-		t.Fatalf("SuspendTask after the gateway was deleted: %v", err)
+
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
 	}
-	if _, err := srv.ResumeTask(ctx, resume); err != nil {
-		t.Fatalf("ResumeTask after the gateway was deleted: %v", err)
+	for _, name := range []string{"running-1", "running-2", "suspended", "unbound"} {
+		spec := &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}}
+		if name != "unbound" {
+			spec.Gateway = &v1alpha1.GatewayRef{Name: "gw"}
+		}
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{Metadata: &v1alpha1.ObjectMeta{Name: name}, Spec: spec}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
 	}
-	if got := hostname(); got != "a.example.com" {
-		t.Errorf("actor's rule after the gateway changed = %q, want a.example.com", got)
+	for _, name := range []string{"running-1", "running-2", "unbound"} {
+		if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: name}); err != nil {
+			t.Fatalf("ResumeTask(%s): %v", name, err)
+		}
+	}
+
+	if err := update("b.example.com"); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	for task, want := range map[string]string{"running-1": "b.example.com", "running-2": "b.example.com", "suspended": "a.example.com", "unbound": ""} {
+		if got := hostname(task); got != want {
+			t.Errorf("after UpdateGateway, %s allows %q, want %q", task, got, want)
+		}
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "suspended"}); err != nil {
+		t.Fatalf("ResumeTask(suspended): %v", err)
+	}
+	if got := hostname("suspended"); got != "b.example.com" {
+		t.Errorf("after resume, suspended allows %q, want b.example.com", got)
+	}
+
+	// One actor's update fails: the gateway is saved, the others get it, and
+	// applying it again retries.
+	sub.SetOnUpdateEgressPolicy(func(_, actor string) error {
+		if actor == "running-1" {
+			return status.Error(codes.FailedPrecondition, "refused")
+		}
+		return nil
+	})
+	err := update("c.example.com")
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, `task "running-1"`) || strings.Contains(msg, "running-2") {
+		t.Fatalf("UpdateGateway with running-1 refusing = %v, want Unavailable naming only running-1", err)
+	}
+	if gw, _ := mem.GetGateway(ctx, "default", "gw"); gw.GetSpec().GetEgress()[0].GetHttps().GetHostnames()[0] != "c.example.com" {
+		t.Errorf("stored gateway = %v, want it saved with c.example.com", gw)
+	}
+	if got1, got2 := hostname("running-1"), hostname("running-2"); got1 != "b.example.com" || got2 != "c.example.com" {
+		t.Errorf("after a partial failure running-1 allows %q and running-2 %q, want b.example.com and c.example.com", got1, got2)
+	}
+	sub.SetOnUpdateEgressPolicy(nil)
+	if err := update("c.example.com"); err != nil {
+		t.Fatalf("UpdateGateway retry: %v", err)
+	}
+	if got := hostname("running-1"); got != "c.example.com" {
+		t.Errorf("after the retry running-1 allows %q, want c.example.com", got)
 	}
 }
 

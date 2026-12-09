@@ -660,7 +660,7 @@ spec:
 //   - ax-server is unreachable even though a rule names it.
 //   - A task without a Gateway reaches nothing.
 //   - A workspace set up through the Gateway reaches the echo server.
-//   - A resume applies the Gateway's current rules to a task that binds it.
+//   - Updating the Gateway applies its rules to a running task that binds it.
 func TestE2E_GatewayEgress(t *testing.T) {
 	ns := defaultAtespace
 	gw := uniqueName("gw-egress")
@@ -765,11 +765,9 @@ func TestE2E_GatewayEgress(t *testing.T) {
 		"Workspace": ws, "Gateway": gw, "Atespace": ns, "URL": echoURL,
 	}))
 
-	// 7. A resume applies the edited Gateway, which no longer allows the echo
-	// server.
+	// 7. The running task gets the edited Gateway, which no longer allows the
+	// echo server.
 	env.apply(t, ns, renderYAML(t, gatewayCRUDManifest, map[string]string{"Name": gw, "Atespace": ns, "Host": noRuleHost}))
-	env.mustRunAX(t, ns, "suspend", "task", bound)
-	env.mustRunAX(t, ns, "resume", "task", bound)
 	err := poll(policyCacheWait, time.Second, func() error {
 		if got, want := get(bound, echoURL), unresolved+echoHost; got != want {
 			return fmt.Errorf("GET %s after the gateway was edited = %q, want %q", echoURL, got, want)

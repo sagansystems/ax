@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1026,13 +1027,35 @@ func (s *stallGetTaskStore) GetTask(ctx context.Context, atespace, name string) 
 	return s.Store.GetTask(ctx, atespace, name)
 }
 
+// signalLocker reports on locked the name of every task lock it acquires.
+type signalLocker struct {
+	lock.Locker
+	locked chan string
+}
+
+func (l *signalLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	unlock, err := l.Locker.Lock(ctx, kind, atespace, name)
+	if err == nil && kind == "task" {
+		l.locked <- name
+	}
+	return unlock, err
+}
+
 // A task waiting behind stalled updates for a free slot gives up its lock
 // within the per-task budget, so its own lifecycle calls are not blocked.
 func TestServer_UpdateGatewayReleasesLockWaitingForSlot(t *testing.T) {
 	ctx := context.Background()
 	st := &stallGetTaskStore{Store: memory.NewStore(), started: make(chan string, 16), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseStalled := func() {
+		releaseOnce.Do(func() {
+			st.stall.Store(false)
+			close(st.release)
+		})
+	}
+	t.Cleanup(releaseStalled)
 	sub := substratetest.NewServer(t)
-	locker := lock.NewMemoryLocker()
+	locker := &signalLocker{Locker: lock.NewMemoryLocker(), locked: make(chan string, 64)}
 	srv := server.NewServer(st, newTestTaskManager(sub), server.Options{Locker: locker, GatewayTaskLockTimeout: 300 * time.Millisecond})
 
 	gateway := func(hostname string) *v1alpha1.Gateway {
@@ -1058,6 +1081,9 @@ func TestServer_UpdateGatewayReleasesLockWaitingForSlot(t *testing.T) {
 		}
 	}
 
+	for len(locker.locked) > 0 {
+		<-locker.locked
+	}
 	st.stall.Store(true)
 	done := make(chan error, 1)
 	go func() {
@@ -1076,27 +1102,23 @@ func TestServer_UpdateGatewayReleasesLockWaitingForSlot(t *testing.T) {
 	for name := range tasks {
 		waiting = name
 	}
-	// Wait until UpdateGateway holds the waiting task's lock.
-	for held := false; !held; {
-		tryCtx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-		unlock, err := locker.Lock(tryCtx, "task", "default", waiting)
-		cancel()
-		if err != nil {
-			held = true
-		} else {
-			unlock()
-			time.Sleep(5 * time.Millisecond)
+	// Wait until UpdateGateway has taken the waiting task's lock; it may
+	// already have released it again.
+	for name := ""; name != waiting; {
+		select {
+		case name = <-locker.locked:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("UpdateGateway never locked %s", waiting)
 		}
 	}
 	lockCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	unlock, err := locker.Lock(lockCtx, "task", "default", waiting)
+	unlock, err := locker.Locker.Lock(lockCtx, "task", "default", waiting)
 	if err != nil {
 		t.Fatalf("%s stayed locked while it waited for a slot: %v", waiting, err)
 	}
 	unlock()
-	st.stall.Store(false)
-	close(st.release)
+	releaseStalled()
 
 	err = <-done
 	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, fmt.Sprintf("task %q", waiting)) || !strings.Contains(msg, "update slot") {

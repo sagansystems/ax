@@ -107,7 +107,9 @@ instead. No mocking library is in `go.mod`.
   writes the atespace's `ax-egress-policy` ConfigMap, read from the Kubernetes
   namespace named after the atespace, as the actor's `default` egress policy
   (`internal/controller/egress.go`), keeping only the keys
-  `spec.destinations` selects (`selectEgressKeys`); the result is the task's
+  `spec.destinations` selects (`selectEgressKeys`; a dotted key such as
+  `slack.v3-monitor.yaml` is an alternate, applied only when
+  `destinations.alternates` names it, in place of `slack.yaml`); the result is the task's
   `EgressPolicyApplied` condition, whose message carries the applied rules'
   digest, or `False`/`UnknownDestination` when a destination is not a key.
   ax-server also re-applies it to Running tasks every

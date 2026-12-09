@@ -55,7 +55,9 @@ location is where to look. How-to lives in the skills.
 
 **A. Correctness**
 - `ax.proto` is the source of truth; `*.pb.go` are generated (`DO NOT EDIT`
-  headers). There is no `make generate` target.
+  headers). There is no `make generate` target: run protoc and protoc-gen-go
+  at the versions in the `ax.pb.go` header, from the repo root:
+  `protoc -I . -I <protoc>/include --go_out=. --go_opt=paths=source_relative pkg/apis/v1alpha1/ax.proto`.
 - `internal/store/postgres/schema.go` loads `schema.sql`; change them together.
 
 **B. Agent Substrate** (details: `/substrate`)
@@ -75,7 +77,8 @@ location is where to look. How-to lives in the skills.
 
 **C. API surface**
 - A `Task`/`Workspace`/`Model` field is defined in `ax.proto`, mapped in
-  `types.go`, validated in `resources.go`, and documented in `docs/manifests.md`.
+  `types.go`, validated in `types.go` (`ValidateTask`) or `resources.go`, and
+  documented in `docs/manifests.md`.
 
 **D. Hygiene**
 - CI fails on an untidy `go.mod`/`go.sum` (`.github/workflows/go.yml`).

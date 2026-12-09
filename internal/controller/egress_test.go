@@ -17,6 +17,7 @@ package controller_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"slices"
 	"strings"
@@ -157,6 +158,20 @@ const (
 - tlsPassthrough:
     hostnames: ["proxy.golang.org"]
     ports: {numbers: [443]}
+`
+	slackYAML = `rules:
+- https:
+    hostnames: ["slack.com"]
+    effects:
+      replaceHeaders:
+      - {header: Authorization, prefix: "Bearer ", credentialUri: "ate-secret://k8s/creds/slack"}
+`
+	slackV3MonitorYAML = `rules:
+- https:
+    hostnames: ["slack.com"]
+    effects:
+      replaceHeaders:
+      - {header: Authorization, prefix: "Bearer ", credentialUri: "ate-secret://k8s/creds/slack-v3-monitor"}
 `
 	githubYAML = `metadata:
   name: ignored
@@ -419,12 +434,19 @@ func TestSelectEgressKeys(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			keys, unknown := controller.SelectEgressKeys(data, tc.dest)
-			if !slices.Equal(keys, tc.wantKeys) {
-				t.Errorf("keys = %v, want %v", keys, tc.wantKeys)
-			}
-			if !slices.Equal(unknown, tc.wantUnknown) {
-				t.Errorf("unknown = %v, want %v", unknown, tc.wantUnknown)
+			withAlternate := maps.Clone(data)
+			withAlternate["slack.v3-monitor.yaml"] = slackV3MonitorYAML
+			for _, d := range []map[string]string{data, withAlternate} {
+				keys, unknown, err := controller.SelectEgressKeys(d, tc.dest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(keys, tc.wantKeys) {
+					t.Errorf("%d keys: keys = %v, want %v", len(d), keys, tc.wantKeys)
+				}
+				if !slices.Equal(unknown, tc.wantUnknown) {
+					t.Errorf("%d keys: unknown = %v, want %v", len(d), unknown, tc.wantUnknown)
+				}
 			}
 		})
 	}
@@ -496,5 +518,203 @@ func TestReconcileEgressPolicy_UnknownDestinationAppliesKnownNames(t *testing.T)
 		if got := hostnames(srv.policies["credtest/egress-task"].GetRules()); !slices.Equal(got, tc.wantHostnames) {
 			t.Errorf("%v: policy hostnames = %v, want %v", tc.dest, got, tc.wantHostnames)
 		}
+	}
+}
+
+func TestSelectEgressKeys_Alternates(t *testing.T) {
+	data := map[string]string{
+		"00-baseline.yaml":      baselineYAML,
+		"github.yaml":           githubYAML,
+		"slack.yaml":            slackYAML,
+		"slack.v3-monitor.yaml": slackV3MonitorYAML,
+		"slack.other.yaml":      slackYAML,
+	}
+	shared := []string{"00-baseline.yaml", "github.yaml", "slack.yaml"}
+
+	for _, tc := range []struct {
+		name        string
+		dest        *v1alpha1.Destinations
+		wantKeys    []string
+		wantUnknown []string
+	}{
+		{name: "unset never gets an alternate", dest: nil, wantKeys: shared},
+		{name: "neither set never gets an alternate", dest: &v1alpha1.Destinations{}, wantKeys: shared},
+		{
+			name:     "deny only never gets an alternate",
+			dest:     &v1alpha1.Destinations{Deny: []string{"github"}},
+			wantKeys: []string{"00-baseline.yaml", "slack.yaml"},
+		},
+		{
+			name:     "allow of the destination gets its own key",
+			dest:     &v1alpha1.Destinations{Allow: []string{"slack"}},
+			wantKeys: []string{"00-baseline.yaml", "slack.yaml"},
+		},
+		{
+			name:     "named alternate replaces its destination",
+			dest:     &v1alpha1.Destinations{Alternates: []string{"slack.v3-monitor"}},
+			wantKeys: []string{"00-baseline.yaml", "github.yaml", "slack.v3-monitor.yaml"},
+		},
+		{
+			name:     "named alternate with allow",
+			dest:     &v1alpha1.Destinations{Allow: []string{"slack"}, Alternates: []string{"slack.v3-monitor"}},
+			wantKeys: []string{"00-baseline.yaml", "slack.v3-monitor.yaml"},
+		},
+		{
+			name:     "named alternate of a destination that is not allowed",
+			dest:     &v1alpha1.Destinations{Allow: []string{"github"}, Alternates: []string{"slack.v3-monitor"}},
+			wantKeys: []string{"00-baseline.yaml", "github.yaml"},
+		},
+		{
+			name:     "deny removes the destination and its alternate",
+			dest:     &v1alpha1.Destinations{Deny: []string{"slack"}, Alternates: []string{"slack.v3-monitor"}},
+			wantKeys: []string{"00-baseline.yaml", "github.yaml"},
+		},
+		{
+			name:        "alternate in allow is unknown and adds nothing",
+			dest:        &v1alpha1.Destinations{Allow: []string{"slack.v3-monitor"}},
+			wantKeys:    []string{"00-baseline.yaml"},
+			wantUnknown: []string{"slack.v3-monitor"},
+		},
+		{
+			name:        "alternate in deny is unknown and removes nothing",
+			dest:        &v1alpha1.Destinations{Deny: []string{"slack.v3-monitor"}},
+			wantKeys:    shared,
+			wantUnknown: []string{"slack.v3-monitor"},
+		},
+		{
+			name:        "missing alternate is unknown and removes its destination",
+			dest:        &v1alpha1.Destinations{Alternates: []string{"slack.v3-monitr"}},
+			wantKeys:    []string{"00-baseline.yaml", "github.yaml"},
+			wantUnknown: []string{"slack.v3-monitr"},
+		},
+		{
+			name:        "alternate of a destination with no keys",
+			dest:        &v1alpha1.Destinations{Alternates: []string{"linear.v3-monitor"}},
+			wantKeys:    shared,
+			wantUnknown: []string{"linear.v3-monitor"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keys, unknown, err := controller.SelectEgressKeys(data, tc.dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(keys, tc.wantKeys) {
+				t.Errorf("keys = %v, want %v", keys, tc.wantKeys)
+			}
+			if !slices.Equal(unknown, tc.wantUnknown) {
+				t.Errorf("unknown = %v, want %v", unknown, tc.wantUnknown)
+			}
+		})
+	}
+}
+
+func TestSelectEgressKeys_AlternateWithoutItsDestinationKey(t *testing.T) {
+	data := map[string]string{"00-baseline.yaml": baselineYAML, "slack.v3-monitor.yaml": slackV3MonitorYAML}
+
+	keys, unknown, err := controller.SelectEgressKeys(data, &v1alpha1.Destinations{Allow: []string{"slack"}})
+	if err != nil || len(unknown) != 0 || !slices.Equal(keys, []string{"00-baseline.yaml"}) {
+		t.Errorf("without alternates: keys = %v, unknown = %v, err = %v; want only the baseline", keys, unknown, err)
+	}
+	keys, unknown, err = controller.SelectEgressKeys(data, &v1alpha1.Destinations{Allow: []string{"slack"}, Alternates: []string{"slack.v3-monitor"}})
+	if err != nil || len(unknown) != 0 || !slices.Equal(keys, []string{"00-baseline.yaml", "slack.v3-monitor.yaml"}) {
+		t.Errorf("with alternates: keys = %v, unknown = %v, err = %v; want the baseline and the alternate", keys, unknown, err)
+	}
+}
+
+func TestSelectEgressKeys_InvalidAlternates(t *testing.T) {
+	data := map[string]string{"00-baseline.yaml": baselineYAML, "slack.a.yaml": slackYAML, "slack.b.yaml": slackYAML}
+	for _, tc := range []struct {
+		alternates []string
+		wantNames  []string
+	}{
+		{[]string{"slack.a", "slack.b"}, []string{`"slack.a"`, `"slack.b"`, `"slack"`}},
+		{[]string{"slack"}, []string{`"slack"`}},
+	} {
+		_, _, err := controller.SelectEgressKeys(data, &v1alpha1.Destinations{Alternates: tc.alternates})
+		if err == nil {
+			t.Errorf("%v: expected an error", tc.alternates)
+			continue
+		}
+		for _, name := range tc.wantNames {
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("%v: error %q does not name %s", tc.alternates, err, name)
+			}
+		}
+	}
+}
+
+func TestReconcileEgressPolicy_AlternateReplacesItsDestination(t *testing.T) {
+	data := map[string]string{
+		"00-baseline.yaml":      baselineYAML,
+		"slack.yaml":            slackYAML,
+		"slack.v3-monitor.yaml": slackV3MonitorYAML,
+	}
+	cms := &fakeConfigMaps{data: map[string]map[string]string{"credtest/ax-egress-policy": data}}
+	r, srv := newEgressReconciler(t, cms)
+	ctx := context.Background()
+
+	credentials := func() []string {
+		var out []string
+		for _, rule := range srv.policies["credtest/egress-task"].GetRules() {
+			for _, h := range rule.GetHttps().GetEffects().GetReplaceHeaders() {
+				out = append(out, h.GetCredentialUri())
+			}
+		}
+		return out
+	}
+
+	task := egressTask()
+	r.ReconcileEgressPolicy(ctx, task)
+	assertCondition(t, task, "EgressPolicyApplied", "True", "EgressPolicyApplied")
+	if got := credentials(); !slices.Equal(got, []string{"ate-secret://k8s/creds/slack"}) {
+		t.Errorf("without alternates: credentials = %v, want only the shared one", got)
+	}
+
+	task = egressTask()
+	task.Spec.Destinations = &v1alpha1.Destinations{Alternates: []string{"slack.v3-monitor"}}
+	r.ReconcileEgressPolicy(ctx, task)
+	assertCondition(t, task, "EgressPolicyApplied", "True", "EgressPolicyApplied")
+	if got := credentials(); !slices.Equal(got, []string{"ate-secret://k8s/creds/slack-v3-monitor"}) {
+		t.Errorf("with the alternate: credentials = %v, want only the alternate's", got)
+	}
+	if got := hostnames(srv.policies["credtest/egress-task"].GetRules()); !slices.Equal(got, []string{"proxy.golang.org", "slack.com"}) {
+		t.Errorf("with the alternate: hostnames = %v, want one slack.com rule", got)
+	}
+}
+
+func TestReconcileEgressPolicy_MissingAlternateNamesTheKey(t *testing.T) {
+	data := map[string]string{"00-baseline.yaml": baselineYAML, "slack.yaml": slackYAML}
+	cms := &fakeConfigMaps{data: map[string]map[string]string{"credtest/ax-egress-policy": data}}
+	r, srv := newEgressReconciler(t, cms)
+
+	task := egressTask()
+	task.Spec.Destinations = &v1alpha1.Destinations{Alternates: []string{"slack.v3-monitor"}}
+	r.ReconcileEgressPolicy(context.Background(), task)
+
+	assertCondition(t, task, "EgressPolicyApplied", "False", "UnknownDestination")
+	if msg := findCondition(task, "EgressPolicyApplied").GetMessage(); !strings.Contains(msg, "slack.v3-monitor") {
+		t.Errorf("condition message %q does not name slack.v3-monitor", msg)
+	}
+	if got := hostnames(srv.policies["credtest/egress-task"].GetRules()); !slices.Equal(got, []string{"proxy.golang.org"}) {
+		t.Errorf("policy hostnames = %v, want the shared slack key left out", got)
+	}
+}
+
+func TestReconcileEgressPolicy_TwoAlternatesOfOneDestinationLeavesPolicy(t *testing.T) {
+	data := map[string]string{"00-baseline.yaml": baselineYAML, "slack.a.yaml": slackYAML, "slack.b.yaml": slackV3MonitorYAML}
+	cms := &fakeConfigMaps{data: map[string]map[string]string{"credtest/ax-egress-policy": data}}
+	r, srv := newEgressReconciler(t, cms)
+
+	task := egressTask()
+	task.Spec.Destinations = &v1alpha1.Destinations{Alternates: []string{"slack.a", "slack.b"}}
+	r.ReconcileEgressPolicy(context.Background(), task)
+
+	assertCondition(t, task, "EgressPolicyApplied", "False", "InvalidEgressPolicy")
+	if msg := findCondition(task, "EgressPolicyApplied").GetMessage(); !strings.Contains(msg, "slack.a") || !strings.Contains(msg, "slack.b") {
+		t.Errorf("condition message %q does not name both alternates", msg)
+	}
+	if len(srv.creates) != 0 || len(srv.updates) != 0 {
+		t.Errorf("expected no policy write, got %d creates and %d updates", len(srv.creates), len(srv.updates))
 	}
 }

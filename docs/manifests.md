@@ -34,6 +34,7 @@ spec:
 
   destinations:   # optional; unset gives every destination of the atespace
     deny: [github]
+    alternates: [slack.v3-monitor]   # optional; replaces slack.yaml with slack.v3-monitor.yaml
 ```
 
 ### Image references
@@ -82,6 +83,19 @@ When the atespace's Kubernetes namespace has an `ax-egress-policy` ConfigMap, ax
 A deny always wins over an allow, and `00-baseline` is always applied, even when denied. A destination added to the ConfigMap later reaches every task without an `allow` list.
 
 A name in `allow` or `deny` that is not a key sets the task's `EgressPolicyApplied` condition to `False` with reason `UnknownDestination`, naming it. The policy is still applied from the names that exist, and an unknown name never widens it: an unknown `allow` name adds nothing, and an unknown `deny` name removes nothing.
+
+#### Alternates
+
+A key whose name before `.yaml` contains a dot is an alternate of the destination named by the part before the first dot: `slack.v3-monitor.yaml` is an alternate of `slack`. Use one when a task needs a different rule for a destination's hosts, such as its own credential, while every other task keeps the shared one. Substrate allows one rule per hostname and port, so a task never gets both.
+
+```yaml
+  destinations:
+    alternates: [slack.v3-monitor]
+```
+
+A task gets an alternate only when `alternates` names it, and the alternate then takes the place of its destination's key. The table above still decides whether the destination is selected at all: `deny: [slack]` removes `slack.yaml` and every `slack.*.yaml`, and with an `allow` list that leaves out `slack`, a named alternate adds nothing. `allow` and `deny` name destinations, so an alternate's name there is unknown.
+
+`ax apply` rejects a name in `alternates` without a dot, and two alternates of the same destination. A named alternate that is not a key sets `EgressPolicyApplied` to `False` with reason `UnknownDestination`, naming it, and the task gets neither that alternate nor its destination's own key.
 
 ax-server re-applies the policy to Running tasks every `--egress-policy-resync-interval`, so a changed ConfigMap reaches them without a restart. Like the rest of the spec, `destinations` cannot change after the task is created.
 

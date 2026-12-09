@@ -408,10 +408,40 @@ func ValidateTask(t *Task) error {
 	if err := ValidateTaskConfig(spec); err != nil {
 		return err
 	}
+	if err := ValidateDestinations(spec.GetDestinations()); err != nil {
+		return err
+	}
 	if err := ValidateTaskSize(t); err != nil {
 		return err
 	}
 	return ValidateResources(spec.GetResources())
+}
+
+// AlternateBase returns the destination that the egress key name (without
+// .yaml) is an alternate of, and false when the name is not an alternate.
+func AlternateBase(name string) (string, bool) {
+	base, rest, ok := strings.Cut(name, ".")
+	if !ok || base == "" || rest == "" {
+		return "", false
+	}
+	return base, true
+}
+
+// ValidateDestinations checks that every name in alternates is an alternate
+// key name and that no two of them replace the same destination.
+func ValidateDestinations(d *Destinations) error {
+	byBase := make(map[string]string, len(d.GetAlternates()))
+	for _, name := range d.GetAlternates() {
+		base, ok := AlternateBase(name)
+		if !ok {
+			return fmt.Errorf("spec.destinations.alternates: %q is not an alternate key name, want <destination>.<name>", name)
+		}
+		if prev, dup := byBase[base]; dup && prev != name {
+			return fmt.Errorf("spec.destinations.alternates: %q and %q are both alternates of %q, name at most one", prev, name, base)
+		}
+		byBase[base] = name
+	}
+	return nil
 }
 
 // MaxEnvValueSize is the longest environment variable value Substrate accepts

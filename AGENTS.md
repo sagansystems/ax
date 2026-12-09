@@ -92,6 +92,19 @@ so upstream syncs merge cleanly.
 - **Substrate** is pinned to v1.0.1.
 - **Egress** uses upstream Gateways; the fork no longer has its own egress
   policy.
+- **Gateway `"*"` hostname** is allowed (`deniedEgressHostname` in
+  `internal/apivalidation/gateway.go`); upstream rejects it pending
+  google/ax#798. See `docs/upstream/gateway-wildcard-hostname.md`.
+- **Gateway updates reach running tasks.** `UpdateGateway` applies the new
+  rules to every Running or Resuming task that binds the Gateway, and every
+  Resume re-applies the bound Gateway's current rules; upstream applies a
+  Gateway only at task creation. See
+  `docs/upstream/gateway-update-running-tasks.md`.
+- **Locks primary key upgrade** in `internal/store/postgres/schema.sql`
+  matches only our `locks` table (`'locks'::regclass`). See
+  `docs/upstream/locks-migration-schema.md`.
+- **`docs/upstream/`** holds the write-ups of fork patches held for upstream;
+  its README lists their status.
 
 ## Done means
 

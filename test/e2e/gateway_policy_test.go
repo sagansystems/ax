@@ -119,13 +119,13 @@ func (s *suiteEnv) suspendResume(t *testing.T, ns, task string) {
 	s.mustRunAX(t, ns, "resume", "task", task)
 }
 
-// TestE2E_GatewayEditNotAppliedToBoundTask records upstream behaviour: an edit
-// to a Gateway reaches neither a running task that binds it nor the same task
-// after a suspend and resume, and the rules it was created with still apply.
-func TestE2E_GatewayEditNotAppliedToBoundTask(t *testing.T) {
+// TestE2E_GatewayEditAppliedOnResume verifies that a resume applies the bound
+// Gateway's current rules: an added host is reachable and a removed host is
+// not, while the running task keeps the rules it resumed with.
+func TestE2E_GatewayEditAppliedOnResume(t *testing.T) {
 	ns := defaultAtespace
-	gw := uniqueName("gw-edit")
-	task := uniqueName("task-gw-edit")
+	gw := uniqueName("gw-resync")
+	task := uniqueName("task-gw-resync")
 	env.deleteOnCleanup(t, ns, "gateway", gw)
 	env.deleteOnCleanup(t, ns, "task", task)
 	a, b := "https://"+hostA+"/", "https://"+hostB+"/"
@@ -134,14 +134,18 @@ func TestE2E_GatewayEditNotAppliedToBoundTask(t *testing.T) {
 	env.apply(t, ns, renderYAML(t, gatewayTaskManifest, map[string]string{"Task": task, "Gateway": gw, "Atespace": ns}))
 	env.mustRunAX(t, ns, "resume", "task", task)
 	expectReachable(t, ns, task, a, resumeSettleWait)
-	expectUnreachable(t, ns, task, b)
 
 	applyGatewayHosts(t, ns, gw, hostA, hostB)
 	expectUnreachable(t, ns, task, b)
 
 	env.suspendResume(t, ns, task)
-	expectReachable(t, ns, task, a, resumeSettleWait)
-	expectUnreachable(t, ns, task, b)
+	expectReachable(t, ns, task, b, resumeSettleWait)
+	expectReachable(t, ns, task, a, policyCacheWait)
+
+	applyGatewayHosts(t, ns, gw, hostB)
+	env.suspendResume(t, ns, task)
+	expectReachable(t, ns, task, b, resumeSettleWait)
+	expectUnreachable(t, ns, task, a)
 }
 
 // TestE2E_NoGatewayNoEgressAfterResume verifies that a task without a Gateway

@@ -88,7 +88,7 @@ To work on content from several sources, put it all in one `Workspace`, for exam
 
 A task binds at most one `Gateway` through `spec.gateway`, for example `gateway: {name: review-bot-gw}`, and can reach only the external hosts that gateway's rules allow. A task with no `gateway` has no external network access. Workspace setup runs in the task's sandbox, so the same rules apply to it: allow the hosts that the workspace's `spec.setup` reaches, such as its Git repositories.
 
-A task gets a copy of the gateway's rules when it is created. Editing the `Gateway` afterwards does not change tasks that already exist; create a new task to pick up the new rules. The bound `Gateway` must already exist in the task's atespace, so list it before the `Task` that binds it, and it cannot be deleted while a task binds it.
+A task gets a copy of the gateway's rules when it is created, and again each time it is resumed. A running task keeps the rules it last resumed with; suspend and resume it to pick up an edit to the `Gateway`. The bound `Gateway` must already exist in the task's atespace, so list it before the `Task` that binds it, and it cannot be deleted while a task binds it.
 
 If Agent Substrate refuses one of the rules, `ax apply` fails and the task is not created.
 

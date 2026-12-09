@@ -78,10 +78,16 @@ The module path stays `github.com/google/ax`. Keep fork changes few and small
 so upstream syncs merge cleanly.
 
 - **Deploys from main.** `.github/workflows/gladly-ax-server-image.yml`
-  publishes `docker.io/sagan/ax-server` and an `ax` CLI release on every push
-  to `main`, and Kargo promotes the image to ax.gladly.cloud. Upstream syncs
-  land on an integration branch (`gladly/ax-vX.Y.Z`) first, as a merge
-  commit; CI runs for `gladly/**` pull requests.
+  publishes `docker.io/sagan/ax-server`, `docker.io/sagan/ax-runner-volume`
+  (from upstream's `Dockerfile.runner-volume`) and an `ax` CLI release on every
+  push to `main`, tagged with the commit's first 8 hex characters, and Kargo
+  promotes ax-server to ax.gladly.cloud. Upstream syncs land on an integration
+  branch (`gladly/ax-vX.Y.Z`) first, as a merge commit; CI runs for `gladly/**`
+  pull requests. Pushes to `gladly/**` publish the same images and a
+  prerelease CLI under `<branch>-<sha8>` tags, which Kargo ignores, so they can
+  be tested before `main` moves. Never give a non-`main` build an 8-hex tag.
+- **Rulesets.** `.github/workflows/rulesets.yml` runs only in `google/ax`;
+  the fork's rulesets are not managed from `.github/rulesets/`.
 - **`/readyz`** on ax-server pings PostgreSQL with a 1s deadline
   (`Options.Ready` in `internal/server/server.go`, `Store.Ping`); `/healthz`
   stays the liveness check.

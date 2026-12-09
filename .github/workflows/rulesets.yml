@@ -35,6 +35,8 @@ permissions:
 
 jobs:
   rulesets:
+    # Gladly fork: hack/apply-rulesets.sh manages google/ax's rulesets, not the fork's
+    if: github.repository == 'google/ax'
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

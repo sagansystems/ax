@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/google/ax/internal/apivalidation"
 	"github.com/google/ax/internal/store"
@@ -141,6 +142,9 @@ func (s *Server) applyGatewayToTasks(ctx context.Context, gw, previous *v1alpha1
 		}
 	}
 	if len(refused) > 0 {
+		// The request's context may already be done; the restore must still run.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
 		if err := s.store.SaveGateway(ctx, previous); err != nil {
 			return status.Errorf(codes.Internal, "Agent Substrate refused gateway %q's rules (%v), and restoring its previous rules failed: %v", gwName, errors.Join(refused...), err)
 		}
@@ -157,8 +161,9 @@ func (s *Server) applyGatewayToTasks(ctx context.Context, gw, previous *v1alpha1
 }
 
 // applyGatewayToNamedTasks gives gw's rules to the named tasks that still bind
-// it, at most gatewayApplyConcurrency at a time. It returns the tasks it
-// changed and one error per task that failed.
+// it. It waits for every task's lock at once, and updates at most
+// gatewayApplyConcurrency actors at a time. It returns the tasks it changed and
+// one error per task that failed.
 func (s *Server) applyGatewayToNamedTasks(ctx context.Context, atespace string, names []string, gw *v1alpha1.Gateway) (applied []string, failed []error) {
 	var (
 		mu  sync.Mutex
@@ -167,10 +172,9 @@ func (s *Server) applyGatewayToNamedTasks(ctx context.Context, atespace string, 
 	)
 	for _, name := range names {
 		wg.Add(1)
-		sem <- struct{}{}
 		go func() {
-			defer func() { <-sem; wg.Done() }()
-			ok, err := s.applyGatewayToTask(ctx, atespace, name, gw)
+			defer wg.Done()
+			ok, err := s.applyGatewayToTask(ctx, atespace, name, gw, sem)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
@@ -188,7 +192,9 @@ func (s *Server) applyGatewayToNamedTasks(ctx context.Context, atespace string, 
 	return applied, failed
 }
 
-func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
+// applyGatewayToTask gives gw's rules to the task under its lock, holding a slot
+// of sem while it calls the store and Agent Substrate.
+func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway, sem chan struct{}) (bool, error) {
 	lockCtx, cancel := context.WithTimeout(ctx, s.gatewayTaskLockTimeout)
 	defer cancel()
 	unlock, err := s.locker.Lock(lockCtx, "task", atespace, taskName)
@@ -196,6 +202,12 @@ func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName stri
 		return false, fmt.Errorf("waiting for the task's lock: %w", err)
 	}
 	defer unlock()
+	select {
+	case sem <- struct{}{}:
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+	defer func() { <-sem }()
 	// The task may have been deleted, or recreated with another binding, since it was listed.
 	task, err := s.getStoredTask(ctx, atespace, taskName)
 	if errors.Is(err, store.ErrNotFound) {

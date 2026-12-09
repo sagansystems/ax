@@ -123,11 +123,12 @@ instead. No mocking library is in `go.mod`.
   Gateway's current rules (`rebindGateway`), and `UpdateGateway` pushes them
   to every bound actor whatever its state, because `atenet-router` resumes a
   suspended actor without AX (`applyGatewayToTasks` in
-  `internal/server/gateway.go`: 8 tasks at a time, at most
-  `Options.GatewayTaskLockTimeout` per task lock, previous Gateway restored
+  `internal/server/gateway.go`: all task locks awaited at once, at most
+  `Options.GatewayTaskLockTimeout` each, 8 actors updated at a time, previous Gateway restored
   when Substrate answers `InvalidArgument`). Both go through
   `ReplaceActorEgressPolicy`, which updates with the policy's uid and version
-  as preconditions and skips an actor whose rules already match. `ResumeTask` treats a deleted Workspace
+  as preconditions and skips an actor whose rules already match. `saveNewTask`
+  re-applies the Gateway if it changed while `CreateTask` provisioned the task. `ResumeTask` treats a deleted Workspace
   as none, and fails before it touches the actor when the store cannot read
   it (`fetchWorkspace` in `internal/server/server.go`). `DeleteWorkspace` and
   `DeleteGateway` refuse while a task binds the object (`findTaskByWorkspace`

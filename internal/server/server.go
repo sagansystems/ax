@@ -20,6 +20,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -333,16 +334,22 @@ func (s *Server) deleteFailedCreate(ctx context.Context, task *v1alpha1.Task) {
 // save fails if either was deleted since CreateTask read it.
 func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace *v1alpha1.Workspace, gateway *v1alpha1.Gateway) error {
 	atespace := task.GetMetadata().GetAtespace()
-	unlockWorkspace, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
+	unlockWorkspace, _, err := lockBound(ctx, s, "workspace", atespace, workspace, s.store.GetWorkspace)
 	if err != nil {
 		return err
 	}
 	defer unlockWorkspace()
-	unlockGateway, err := lockBound(ctx, s, "gateway", atespace, gateway, s.store.GetGateway)
+	unlockGateway, liveGateway, err := lockBound(ctx, s, "gateway", atespace, gateway, s.store.GetGateway)
 	if err != nil {
 		return err
 	}
 	defer unlockGateway()
+	// An UpdateGateway since CreateTask read the gateway did not see this unsaved task.
+	if gateway != nil && !proto.Equal(liveGateway.GetSpec(), gateway.GetSpec()) {
+		if err := s.substrate.ReplaceActorEgressPolicy(ctx, atespace, task.GetMetadata().GetName(), liveGateway.GetSpec().GetEgress()); err != nil {
+			return substrateError(err, fmt.Sprintf("binding gateway %q", gateway.GetMetadata().GetName()))
+		}
+	}
 	if err := s.saveTask(ctx, task); err != nil {
 		return status.Errorf(codes.Internal, "saving task: %v", err)
 	}
@@ -350,26 +357,26 @@ func (s *Server) saveNewTask(ctx context.Context, task *v1alpha1.Task, workspace
 }
 
 // lockBound takes the shared lock of bound, the Workspace or Gateway that a new
-// task binds, and fails if bound is no longer the stored one. A nil bound
-// needs no lock.
-func lockBound[T interface{ GetMetadata() *v1alpha1.ObjectMeta }](ctx context.Context, s *Server, kind, atespace string, bound T, get func(ctx context.Context, atespace, name string) (T, error)) (unlock func(), err error) {
+// task binds, and fails if bound is no longer the stored one. It returns the
+// stored object as it is under the lock. A nil bound needs no lock.
+func lockBound[T interface{ GetMetadata() *v1alpha1.ObjectMeta }](ctx context.Context, s *Server, kind, atespace string, bound T, get func(ctx context.Context, atespace, name string) (T, error)) (unlock func(), live T, err error) {
 	name := bound.GetMetadata().GetName()
 	if name == "" {
-		return func() {}, nil
+		return func() {}, live, nil
 	}
 	unlock, err = s.locker.RLock(ctx, kind, atespace, name)
 	if err != nil {
-		return nil, status.Errorf(codes.Aborted, "locking %s %s/%s: %v", kind, atespace, name, err)
+		return nil, live, status.Errorf(codes.Aborted, "locking %s %s/%s: %v", kind, atespace, name, err)
 	}
-	live, err := get(ctx, atespace, name)
+	live, err = get(ctx, atespace, name)
 	if err == nil && live.GetMetadata().GetUid() == bound.GetMetadata().GetUid() {
-		return unlock, nil
+		return unlock, live, nil
 	}
 	unlock()
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return nil, status.Errorf(codes.Internal, "getting %s %q: %v", kind, name, err)
+		return nil, live, status.Errorf(codes.Internal, "getting %s %q: %v", kind, name, err)
 	}
-	return nil, status.Errorf(codes.FailedPrecondition, "%s %q in atespace %q was deleted while the task was created", kind, name, atespace)
+	return nil, live, status.Errorf(codes.FailedPrecondition, "%s %q in atespace %q was deleted while the task was created", kind, name, atespace)
 }
 
 func (s *Server) DeleteTask(ctx context.Context, req *v1alpha1.DeleteTaskRequest) (*emptypb.Empty, error) {

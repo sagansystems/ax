@@ -4,7 +4,7 @@ Fork changes that belong in `google/ax`. Each file below is written so it can be
 
 | Patch | Status | Fork commits |
 |---|---|---|
-| [Allow a bare `"*"` hostname in Gateway egress rules](gateway-wildcard-hostname.md) | held | `f92e0bf` (change), `40c3c3a` and `1693d98` (E2E) |
+| [Allow a bare `"*"` hostname in Gateway egress rules](gateway-wildcard-hostname.md) | held | `f92e0bf` (change), `40c3c3a`, `1693d98` and `a5facda` (E2E) |
 | [Apply an updated Gateway to the running tasks that bind it](gateway-update-running-tasks.md) | held | `7300528` (resume), `946e837` (update), `97bb86c` (lock wait), `61f2448` (E2E) |
 | [Restrict the locks primary key upgrade to AX's own table](locks-migration-schema.md) | held | `bfb1452` |
 

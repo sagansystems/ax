@@ -155,6 +155,17 @@ func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName stri
 		return false, fmt.Errorf("waiting for the task's lock: %w", err)
 	}
 	defer unlock()
+	// The task may have been deleted, or recreated with another binding, since it was listed.
+	task, err := s.getStoredTask(ctx, atespace, taskName)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("reading task: %w", err)
+	}
+	if task.GetSpec().GetGateway().GetName() != gw.Metadata.Name {
+		return false, nil
+	}
 	return s.taskManager.ApplyGatewayIfRunning(ctx, atespace, taskName, gw)
 }
 

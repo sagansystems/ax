@@ -844,6 +844,58 @@ func TestServer_UpdateGatewayAppliesToRunningTasks(t *testing.T) {
 	}
 }
 
+// UpdateGateway lists the bound tasks before it locks each one. A task rebound
+// to another Gateway in between keeps its rules.
+func TestServer_UpdateGatewaySkipsTaskReboundAfterListing(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	locker := &hookLocker{Locker: lock.NewMemoryLocker()}
+	srv := server.NewServer(mem, tm, server.Options{Locker: locker})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+		Metadata: &v1alpha1.ObjectMeta{Name: "task"},
+		Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+	}}); err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: "task"}); err != nil {
+		t.Fatalf("ResumeTask: %v", err)
+	}
+
+	locker.beforeLock = func(kind, name string) error {
+		if kind != "task" || name != "task" {
+			return nil
+		}
+		task, err := mem.GetTask(ctx, "default", "task")
+		if err != nil {
+			return err
+		}
+		task.Spec.Gateway = &v1alpha1.GatewayRef{Name: "other"}
+		return mem.SaveTask(ctx, task)
+	}
+	if _, err := srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")}); err != nil {
+		t.Fatalf("UpdateGateway: %v", err)
+	}
+	policy, _ := sub.EgressPolicy("default", "task")
+	if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != "a.example.com" {
+		t.Errorf("rebound task allows %q, want a.example.com (unchanged)", got)
+	}
+}
+
 // UpdateGateway does not wait indefinitely for a task whose lock is held, such
 // as by a slow Resume: it reports that task and still updates the others.
 func TestServer_UpdateGatewayBoundsTaskLockWait(t *testing.T) {
@@ -1517,11 +1569,21 @@ func TestServer_CreateTask_FailureLeavesNothing(t *testing.T) {
 	assertNothingLeft()
 }
 
-// hookLocker runs beforeRLock, if set, before it takes a shared lock, and
-// fails the lock with the error that returns.
+// hookLocker runs beforeRLock or beforeLock, if set, before it takes a shared
+// or exclusive lock, and fails the lock with the error that returns.
 type hookLocker struct {
 	lock.Locker
 	beforeRLock func(kind string) error
+	beforeLock  func(kind, name string) error
+}
+
+func (l *hookLocker) Lock(ctx context.Context, kind, atespace, name string) (func(), error) {
+	if l.beforeLock != nil {
+		if err := l.beforeLock(kind, name); err != nil {
+			return nil, err
+		}
+	}
+	return l.Locker.Lock(ctx, kind, atespace, name)
 }
 
 func (l *hookLocker) RLock(ctx context.Context, kind, atespace, name string) (func(), error) {

@@ -25,6 +25,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -173,7 +175,7 @@ func TestEnsureServerURLWithoutKubectl(t *testing.T) {
 
 func TestEnsureServerURLCancel(t *testing.T) {
 	// kubectl never reports a forwarded port. Cancelling the context returns
-	// before the 5 s wait for the port ends, and records no tunnel.
+	// before the wait for the port ends, and records no tunnel.
 	t.Setenv("AX_HOME", t.TempDir())
 	bin := t.TempDir()
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -211,4 +213,94 @@ func TestEnsureServerURLUsesKubectlResolver(t *testing.T) {
 	if !called || !errors.Is(err, want) {
 		t.Fatalf("EnsureServerURL() called resolver = %v, error = %v; want the resolver's error", called, err)
 	}
+}
+
+// TestPortForwardWaitsForSlowKubectl reproduces kubectl taking longer than
+// upstream's 5s (EnsureServerURL) and 8s (PortForward) limits to print its
+// listen line, as it does when an exec credential plugin such as tsh is slow.
+func TestPortForwardWaitsForSlowKubectl(t *testing.T) {
+	if testing.Short() {
+		t.Skip("waits 9s for a fake kubectl")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+
+	useFakeKubectl(t, fmt.Sprintf("sleep 9\necho 'Forwarding from 127.0.0.1:%d -> 8080'\nexec sleep 60", port))
+	const kubeContext = "slow-kubectl"
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		got, err := EnsureServerURL(context.Background(), Options{Context: kubeContext})
+		if err != nil {
+			t.Errorf("EnsureServerURL after %s: %v", time.Since(start), err)
+			return
+		}
+		defer func() { _ = StopTunnelByContext(kubeContext) }()
+		if want := fmt.Sprintf("http://127.0.0.1:%d", port); got != want {
+			t.Errorf("EnsureServerURL = %q, want %q", got, want)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		got, cleanup, err := PortForward(context.Background(), nil, kubeContext, "ate-system", "svc/atenet-router", 443)
+		if err != nil {
+			t.Errorf("PortForward after %s: %v", time.Since(start), err)
+			return
+		}
+		defer cleanup()
+		if got != port {
+			t.Errorf("PortForward port = %d, want %d", got, port)
+		}
+	}()
+	wg.Wait()
+}
+
+// TestPortForwardFailsFastWhenKubectlExits checks that an exited kubectl is
+// reported at once rather than after portForwardReadyTimeout.
+func TestPortForwardFailsFastWhenKubectlExits(t *testing.T) {
+	useFakeKubectl(t, "echo 'error: pods is forbidden' >&2\nexit 1")
+	const kubeContext = "failing-kubectl"
+	const limit = 10 * time.Second
+
+	start := time.Now()
+	_, err := EnsureServerURL(context.Background(), Options{Context: kubeContext})
+	if err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Errorf("EnsureServerURL error = %v, want kubectl's forbidden error", err)
+	}
+	if d := time.Since(start); d > limit {
+		t.Errorf("EnsureServerURL took %s to report kubectl's exit, want under %s", d, limit)
+	}
+
+	start = time.Now()
+	_, _, err = PortForward(context.Background(), nil, kubeContext, "ate-system", "svc/atenet-router", 443)
+	if err == nil || !strings.Contains(err.Error(), "forbidden") {
+		t.Errorf("PortForward error = %v, want kubectl's forbidden error", err)
+	}
+	if d := time.Since(start); d > limit {
+		t.Errorf("PortForward took %s to report kubectl's exit, want under %s", d, limit)
+	}
+}
+
+// useFakeKubectl puts a kubectl running body on PATH and isolates AX_HOME.
+func useFakeKubectl(t *testing.T, body string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "kubectl"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AX_HOME", t.TempDir())
+	t.Setenv("AX_SERVER", "")
 }

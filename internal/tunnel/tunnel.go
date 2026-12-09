@@ -34,6 +34,9 @@ import (
 
 var portForwardRegex = regexp.MustCompile(`Forwarding from .*:(\d+)\s+->`)
 
+// kubectl authenticates before it listens; an exec credential plugin such as tsh can take tens of seconds.
+const portForwardReadyTimeout = 60 * time.Second
+
 // ErrKubectlNotFound is returned by InstalledKubectl when kubectl is neither
 // on PATH nor in ~/.ax/bin.
 var ErrKubectlNotFound = errors.New("kubectl not found on PATH or in ~/.ax/bin")
@@ -325,7 +328,7 @@ func EnsureServerURL(ctx context.Context, opts Options) (string, error) {
 
 		localPort = 0
 		earlyExit := false
-		deadline := time.Now().Add(5 * time.Second)
+		deadline := time.Now().Add(portForwardReadyTimeout)
 		for time.Now().Before(deadline) && ctx.Err() == nil {
 			time.Sleep(50 * time.Millisecond)
 
@@ -359,7 +362,7 @@ func EnsureServerURL(ctx context.Context, opts Options) (string, error) {
 			_ = cmd.Process.Kill()
 			<-exited
 			logData, _ := os.ReadFile(logPath)
-			lastErr = fmt.Errorf("timeout waiting for kubectl port-forward on context %q: %s", ctxName, strings.TrimSpace(string(logData)))
+			lastErr = fmt.Errorf("timed out after %s waiting for kubectl port-forward on context %q: %s", portForwardReadyTimeout, ctxName, strings.TrimSpace(string(logData)))
 		}
 
 		if localPort > 0 {
@@ -501,9 +504,9 @@ func PortForward(ctx context.Context, kubectl KubectlResolver, kubeContext, name
 	case err := <-errChan:
 		cleanup()
 		return 0, nil, err
-	case <-time.After(8 * time.Second):
+	case <-time.After(portForwardReadyTimeout):
 		cleanup()
-		return 0, nil, fmt.Errorf("timed out waiting for port-forward to %s", targetResource)
+		return 0, nil, fmt.Errorf("timed out after %s waiting for port-forward to %s", portForwardReadyTimeout, targetResource)
 	case <-ctx.Done():
 		cleanup()
 		return 0, nil, ctx.Err()

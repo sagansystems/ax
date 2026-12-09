@@ -11,6 +11,7 @@ Agent Substrate itself accepts `*`. Since Substrate v1.0.1, atenet-egress resolv
 ## Change
 
 - Remove the `name == "*"` case from `deniedEgressHostname`. Every other check stays: IP addresses, `localhost` and names under it, and `tlsPassthrough` rules without `ports` are still rejected.
+- Reject `*` in an `http` or `https` rule that sets `effects` (`ValidateCustom_GatewaySpec_Egress`), because `effects.replace_headers` would then add its credential to requests to every host.
 - Remove the matching line from "`ax apply` rejects a rule that" in `docs/manifests.md`.
 
 This is the smallest change that unblocks the use case. It does not add the explicit `allowAll` rule #798 proposes; if upstream prefers that shape, this patch can become its implementation detail.
@@ -24,7 +25,7 @@ Verified in Kind with Substrate v1.0.1:
 
 ## Tests
 
-- `internal/apivalidation/gateway_test.go`: `*` is accepted in an `https` rule, in a `tlsPassthrough` rule, and in UpdateGateway.
+- `internal/apivalidation/gateway_test.go`: `*` is accepted in `http`, `https` and `tlsPassthrough` rules without effects and in UpdateGateway, and rejected in an `http` or `https` rule that sets a credential header.
 - `test/e2e/gateway_wildcard_test.go`:
   - `TestE2E_GatewayWildcard` creates a Gateway with `tlsPassthrough ["*"]` on 443 and `http ["*"]` on 80 and 8080, reaches `https://example.com`, and checks that the address filter refuses loopback, link-local and metadata names. The checks use `curl --resolve` to a public address so the request reaches the egress gateway, which then resolves the name itself; without it the sandbox network refuses those addresses before egress.
   - `TestE2E_WorkspaceSetupGitHubEgress` checks that a workspace's `setup.gateway` allowing github.com lets setup clone a repository, and that setup fails without it.

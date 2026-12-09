@@ -66,6 +66,9 @@ func TestValidateCreateGatewayRequest(t *testing.T) {
 		{name: "names that resemble denied ones", req: https(nil, "notlocalhost", "1.example.com")},
 		{name: "every host", req: https(nil, "*")},
 		{name: "every host over passthrough", req: passthrough(port443, "*")},
+		{name: "every host over http", req: http(nil, "*")},
+		{name: "every host with a credential", req: https(credential, "api.example.com", "*"), want: hostname("https", 1)},
+		{name: "every host with a credential over http", req: http(credential, "*"), want: hostname("http", 0)},
 		{name: "rule without a kind", req: gateway(&ateapipb.EgressRule{}), want: field.ErrorList{field.Invalid(rule, nil, "")}},
 		{
 			name: "rule with two kinds",

@@ -256,6 +256,7 @@ Instead of `credentialUri`, a header can take `actorJwt`: the egress gateway the
 
 `ax apply` rejects a rule that:
 
+- uses `*` alone as a hostname in an `http` or `https` rule that sets `effects`, which would send its headers to every host;
 - names an IP address;
 - names `localhost` or a name under it, which would be the egress gateway's own: a task reaches its own localhost without a rule;
 - is a `tlsPassthrough` rule without `ports`.

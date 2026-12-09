@@ -71,6 +71,28 @@ Load the matching skill before editing:
 
 Skills live in `skills/<name>/SKILL.md`. Add a row here when you add one.
 
+## Fork differences
+
+This is Gladly's fork (`sagansystems/ax`) of `google/ax`, synced to v0.4.0.
+The module path stays `github.com/google/ax`. Keep fork changes few and small
+so upstream syncs merge cleanly.
+
+- **Deploys from main.** `.github/workflows/gladly-ax-server-image.yml`
+  publishes `docker.io/sagan/ax-server` and an `ax` CLI release on every push
+  to `main`, and Kargo promotes the image to ax.gladly.cloud. Upstream syncs
+  land on an integration branch (`gladly/ax-vX.Y.Z`) first, as a merge
+  commit; CI runs for `gladly/**` pull requests.
+- **`/readyz`** on ax-server pings PostgreSQL with a 1s deadline
+  (`Options.Ready` in `internal/server/server.go`, `Store.Ping`); `/healthz`
+  stays the liveness check.
+- **`--max-connection-age` / `--max-connection-age-grace`** make gRPC clients
+  reconnect so they spread across replicas (`internal/server/connage.go`).
+- **Port-forward wait.** `internal/tunnel` waits up to 60s for kubectl to
+  listen, because Teleport's `tsh` credential plugin is slow.
+- **Substrate** is pinned to v1.0.1.
+- **Egress** uses upstream Gateways; the fork no longer has its own egress
+  policy.
+
 ## Done means
 
 1. `make verify`, the build, and `go test ./...` pass.

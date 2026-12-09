@@ -1,7 +1,7 @@
 # Version-pinned installation
 
 > [!TIP]
-> For automated setup, use `ax local start` to stand up a self-contained local Kubernetes 1.36+ cluster with Agent Substrate `v1.0.0` and AX, or `ax install` to register Substrate caller permissions, resolve `@sha256` digests, and deploy AX onto an existing cluster. The manual steps below document the underlying version-pinned deployment contract for auditing and custom environments.
+> For automated setup, use `ax local start` to stand up a self-contained local Kubernetes 1.36+ cluster with Agent Substrate `v1.0.1` and AX, or `ax install` to register Substrate caller permissions, resolve `@sha256` digests, and deploy AX onto an existing cluster. The manual steps below document the underlying version-pinned deployment contract for auditing and custom environments.
 
 This source-install recipe uses the development baseline in the
 [version table](#version-compatibility), not the v0.3.x deployment

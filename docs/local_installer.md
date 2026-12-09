@@ -66,7 +66,7 @@ ax ssh demo-task -- cat /workspace/hello.txt
 
 ## 4. Deploy to a remote cluster
 
-The cluster needs Kubernetes 1.36+ (GKE 1.37+) with `ClusterTrustBundle` and `PodCertificateRequest` enabled, Agent Substrate `v1.0.0` in `ate-system` with a gVisor `WorkerPool` and a snapshot location, and a default `StorageClass`.
+The cluster needs Kubernetes 1.36+ (GKE 1.37+) with `ClusterTrustBundle` and `PodCertificateRequest` enabled, Agent Substrate `v1.0.1` in `ate-system` with a gVisor `WorkerPool` and a snapshot location, and a default `StorageClass`.
 
 ```bash
 ax ctx <remote-context>

@@ -11,14 +11,14 @@ AX schedules every `Task` as a sandboxed **actor** on
 [Agent Substrate](https://github.com/agent-substrate/substrate). AX owns the
 declarative layer (Task/Workspace/Model, task manager, CLI); Substrate owns
 isolation, checkpoint/restore, worker placement and in-cluster routing.
-Facts below were verified against `main` on 2026-11-06 — re-check `go.mod`
+Facts below were verified against the fork's v0.4.0 sync on 2026-12-08 — re-check `go.mod`
 and `hack/setup-e2e-kind.sh` if they look stale.
 
 ## 1. Module map
 
 | Module | Pinned | Provides | Imported by |
 |---|---|---|---|
-| `go.ate.dev/substrate` | `v1.0.0` | Control API protos `api/ateapi/v1` (atespaces, actor templates, actors, tags, snapshot fidelity, suspend/resume, egress rules) and `pkg/postgressetup` | `internal/substrate`, `internal/substrate/substratetest`, `internal/install/substrate`, `internal/server`, `internal/controller`, `internal/apivalidation`, `test/e2e`, `pkg/apis/v1alpha1` (its `.proto` files import `ateapi.proto`) |
+| `go.ate.dev/substrate` | `v1.0.1` | Control API protos `api/ateapi/v1` (atespaces, actor templates, actors, tags, snapshot fidelity, suspend/resume, egress rules) and `pkg/postgressetup` | `internal/substrate`, `internal/substrate/substratetest`, `internal/install/substrate`, `internal/server`, `internal/controller`, `internal/apivalidation`, `test/e2e`, `pkg/apis/v1alpha1` (its `.proto` files import `ateapi.proto`) |
 | `github.com/agent-substrate/env` | `v0.0.11-0.20260912052224-4468a200b170` (pseudo-version) | Guest services served inside the sandbox (process exec + file system gRPC) and `proto/ateenv/v1alpha` | `internal/guest`, `internal/metadata` |
 
 There is no `replace` directive for either module. Local hacking against a
@@ -180,7 +180,7 @@ instead. No mocking library is in `go.mod`.
   (`internal/controller/workspace.go`) requires `SNAPSHOT_STORAGE_STATE_COMPLETED`
   (populated by `internal/substrate/substratetest/server.go` in tests).
 - Envoy sidecars stay unready after a restart of only the container next to
-  them in stock Substrate `v1.0.0` (google/ax#697,
+  them in stock Substrate `v1.0.0` and `v1.0.1` (google/ax#697,
   https://github.com/agent-substrate/substrate/issues/3601). On SIGTERM the
   `atenet-router` container of `atenet-router`, and `ext-proc` of
   `atenet-egress`, call `POST /healthcheck/fail` and

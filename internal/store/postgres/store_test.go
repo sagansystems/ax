@@ -379,6 +379,42 @@ func TestSchemaUpgradesLegacySingleColumnLocksPK(t *testing.T) {
 	defer u2()
 }
 
+// The locks primary key upgrade looks only at our locks table, not one of the
+// same name in another schema.
+func TestSchemaUpgradeIgnoresLocksInOtherSchemas(t *testing.T) {
+	s := openTest(t, Options{})
+	ctx := t.Context()
+
+	if _, err := s.pool.Exec(ctx, `
+		DROP SCHEMA IF EXISTS ax_test_other CASCADE;
+		CREATE SCHEMA ax_test_other;
+		CREATE TABLE ax_test_other.locks (key text PRIMARY KEY);
+	`); err != nil {
+		t.Fatalf("creating a legacy locks table in another schema: %v", err)
+	}
+	t.Cleanup(func() { _, _ = s.pool.Exec(context.Background(), `DROP SCHEMA ax_test_other CASCADE`) })
+
+	primaryKey := func(table string) (oid uint32, columns int16) {
+		t.Helper()
+		if err := s.pool.QueryRow(ctx,
+			`SELECT indexrelid::oid, indnatts FROM pg_index WHERE indrelid = $1::regclass AND indisprimary`, table,
+		).Scan(&oid, &columns); err != nil {
+			t.Fatalf("reading primary key of %s: %v", table, err)
+		}
+		return oid, columns
+	}
+	before, _ := primaryKey("locks")
+	if err := createSchema(ctx, s.pool); err != nil {
+		t.Fatalf("createSchema: %v", err)
+	}
+	if after, columns := primaryKey("locks"); after != before || columns != 2 {
+		t.Errorf("locks primary key = index %d on %d columns, want index %d (unchanged) on 2", after, columns, before)
+	}
+	if _, columns := primaryKey("ax_test_other.locks"); columns != 1 {
+		t.Errorf("ax_test_other.locks primary key has %d columns, want 1 (untouched)", columns)
+	}
+}
+
 func TestSaveTaskPreservesUnspecifiedState(t *testing.T) {
 	s := openTest(t, Options{})
 	ctx := t.Context()

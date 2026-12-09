@@ -67,8 +67,7 @@ BEGIN
     IF EXISTS (
         SELECT 1
         FROM pg_index i
-        JOIN pg_class c ON c.oid = i.indrelid
-        WHERE c.relname = 'locks' AND i.indisprimary AND i.indnatts = 1
+        WHERE i.indrelid = 'locks'::regclass AND i.indisprimary AND i.indnatts = 1
     ) THEN
         ALTER TABLE locks DROP CONSTRAINT locks_pkey;
         ALTER TABLE locks ADD PRIMARY KEY (key, token);

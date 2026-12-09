@@ -95,9 +95,17 @@ message TaskSpec {
 // without the .yaml suffix. With allow set the task gets 00-baseline and the
 // allowed keys, otherwise every key; deny removes keys from either. 00-baseline
 // is always applied.
+//
+// A key whose name has a dot, such as slack.v3-monitor, is an alternate of the
+// destination named by the part before the first dot (slack). A task gets an
+// alternate only when alternates names it, and then in place of that
+// destination's own key; allow and deny name the destination, never the
+// alternate.
 message Destinations {
   repeated string allow = 1;
   repeated string deny = 2;
+  // alternates names alternate keys, at most one per destination.
+  repeated string alternates = 3;
 }
 
 message EnvVar {

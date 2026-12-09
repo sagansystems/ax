@@ -145,7 +145,10 @@ func rulesDigest(rules []*ateapipb.EgressRule) string {
 // egressRulesFromConfigMap merges the rules of the *.yaml keys that dest selects, in key order; metadata is ignored.
 // unknown lists the names in dest that are not keys.
 func egressRulesFromConfigMap(data map[string]string, dest *v1alpha1.Destinations) (rules []*ateapipb.EgressRule, unknown []string, err error) {
-	keys, unknown := selectEgressKeys(data, dest)
+	keys, unknown, err := selectEgressKeys(data, dest)
+	if err != nil {
+		return nil, nil, err
+	}
 	for _, k := range keys {
 		policy, err := egressPolicyFromYAML([]byte(data[k]))
 		if err != nil {
@@ -156,10 +159,19 @@ func egressRulesFromConfigMap(data map[string]string, dest *v1alpha1.Destination
 	return rules, unknown, nil
 }
 
-// selectEgressKeys returns the sorted *.yaml keys dest selects: every key, or
-// only the allowed ones when allow is set, minus the denied ones. The baseline
-// is always selected.
-func selectEgressKeys(data map[string]string, dest *v1alpha1.Destinations) (keys, unknown []string) {
+// selectEgressKeys returns the sorted *.yaml keys dest selects: every
+// destination, or only the allowed ones when allow is set, minus the denied
+// ones. The baseline is always selected. A key whose name has a dot is an
+// alternate of the destination before the dot: it is selected only when
+// dest.alternates names it, and then in place of that destination's key.
+// The baseline has no alternates. unknown lists the destinations in allow or
+// deny that have no key, and the alternates that are not keys or are of the
+// baseline; an unknown alternate of another destination still removes that
+// destination's key.
+func selectEgressKeys(data map[string]string, dest *v1alpha1.Destinations) (keys, unknown []string, err error) {
+	if err := v1alpha1.ValidateDestinations(dest); err != nil {
+		return nil, nil, err
+	}
 	allow := make(map[string]bool, len(dest.GetAllow()))
 	for _, name := range dest.GetAllow() {
 		allow[name] = true
@@ -168,34 +180,63 @@ func selectEgressKeys(data map[string]string, dest *v1alpha1.Destinations) (keys
 	for _, name := range dest.GetDeny() {
 		deny[name] = true
 	}
+	alternates := make(map[string]string, len(dest.GetAlternates()))
+	for _, name := range dest.GetAlternates() {
+		base, _ := v1alpha1.AlternateBase(name)
+		if base == baselineDestination {
+			unknown = append(unknown, name)
+			continue
+		}
+		alternates[base] = name
+	}
 
-	names := make(map[string]bool, len(data))
+	present := make(map[string]bool, len(data))
+	destinations := make(map[string]bool, len(data))
 	for k := range data {
 		name, ok := strings.CutSuffix(k, egressKeySuffix)
 		if !ok {
 			continue
 		}
-		names[name] = true
+		present[name] = true
+		if base, ok := v1alpha1.AlternateBase(name); ok {
+			destinations[base] = true
+		} else {
+			destinations[name] = true
+		}
+	}
+
+	for d := range destinations {
 		switch {
-		case name == baselineDestination:
-		case deny[name]:
+		case d == baselineDestination:
+		case deny[d]:
 			continue
-		case len(allow) > 0 && !allow[name]:
+		case len(allow) > 0 && !allow[d]:
 			continue
 		}
-		keys = append(keys, k)
+		name := d
+		if alt, ok := alternates[d]; ok {
+			name = alt
+		}
+		if present[name] {
+			keys = append(keys, name+egressKeySuffix)
+		}
 	}
 	sort.Strings(keys)
 
 	for _, set := range []map[string]bool{allow, deny} {
 		for name := range set {
-			if !names[name] && !slices.Contains(unknown, name) {
+			if !destinations[name] && !slices.Contains(unknown, name) {
 				unknown = append(unknown, name)
 			}
 		}
 	}
+	for _, name := range alternates {
+		if !present[name] && !slices.Contains(unknown, name) {
+			unknown = append(unknown, name)
+		}
+	}
 	sort.Strings(unknown)
-	return keys, unknown
+	return keys, unknown, nil
 }
 
 // egressPolicyFromYAML mirrors kubectl-ate's egressPolicyFromManifest at

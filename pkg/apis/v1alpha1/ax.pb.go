@@ -292,10 +292,18 @@ func (x *TaskSpec) GetDestinations() *Destinations {
 // without the .yaml suffix. With allow set the task gets 00-baseline and the
 // allowed keys, otherwise every key; deny removes keys from either. 00-baseline
 // is always applied.
+//
+// A key whose name has a dot, such as slack.v3-monitor, is an alternate of the
+// destination named by the part before the first dot (slack). A task gets an
+// alternate only when alternates names it, and then in place of that
+// destination's own key; allow and deny name the destination, never the
+// alternate.
 type Destinations struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Allow         []string               `protobuf:"bytes,1,rep,name=allow,proto3" json:"allow,omitempty"`
-	Deny          []string               `protobuf:"bytes,2,rep,name=deny,proto3" json:"deny,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Allow []string               `protobuf:"bytes,1,rep,name=allow,proto3" json:"allow,omitempty"`
+	Deny  []string               `protobuf:"bytes,2,rep,name=deny,proto3" json:"deny,omitempty"`
+	// alternates names alternate keys, at most one per destination.
+	Alternates    []string `protobuf:"bytes,3,rep,name=alternates,proto3" json:"alternates,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -340,6 +348,13 @@ func (x *Destinations) GetAllow() []string {
 func (x *Destinations) GetDeny() []string {
 	if x != nil {
 		return x.Deny
+	}
+	return nil
+}
+
+func (x *Destinations) GetAlternates() []string {
+	if x != nil {
+		return x.Alternates
 	}
 	return nil
 }
@@ -2424,10 +2439,13 @@ const file_pkg_apis_v1alpha1_ax_proto_rawDesc = "" +
 	"\tworkspace\x18\x05 \x01(\v2\x19.ax.v1alpha1.WorkspaceRefR\tworkspace\x12\x14\n" +
 	"\x05debug\x18\x06 \x01(\bR\x05debug\x12/\n" +
 	"\x06config\x18\a \x01(\v2\x17.google.protobuf.StructR\x06config\x12=\n" +
-	"\fdestinations\x18\b \x01(\v2\x19.ax.v1alpha1.DestinationsR\fdestinations\"8\n" +
+	"\fdestinations\x18\b \x01(\v2\x19.ax.v1alpha1.DestinationsR\fdestinations\"X\n" +
 	"\fDestinations\x12\x14\n" +
 	"\x05allow\x18\x01 \x03(\tR\x05allow\x12\x12\n" +
-	"\x04deny\x18\x02 \x03(\tR\x04deny\"2\n" +
+	"\x04deny\x18\x02 \x03(\tR\x04deny\x12\x1e\n" +
+	"\n" +
+	"alternates\x18\x03 \x03(\tR\n" +
+	"alternates\"2\n" +
 	"\x06EnvVar\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value\"y\n" +

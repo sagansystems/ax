@@ -461,6 +461,25 @@ func TestValidateTask(t *testing.T) {
 			wantErr: "task: encoded launch configuration",
 		},
 		{
+			name: "alternates",
+			spec: &v1alpha1.TaskSpec{Destinations: &v1alpha1.Destinations{Alternates: []string{"slack.v3-monitor", "github.v3-monitor", "slack.v3-monitor"}}},
+		},
+		{
+			name:    "alternate without a dot",
+			spec:    &v1alpha1.TaskSpec{Destinations: &v1alpha1.Destinations{Alternates: []string{"slack"}}},
+			wantErr: `spec.destinations.alternates: "slack" is not an alternate key name`,
+		},
+		{
+			name:    "alternate with an empty name",
+			spec:    &v1alpha1.TaskSpec{Destinations: &v1alpha1.Destinations{Alternates: []string{"slack."}}},
+			wantErr: `spec.destinations.alternates: "slack." is not an alternate key name`,
+		},
+		{
+			name:    "two alternates of one destination",
+			spec:    &v1alpha1.TaskSpec{Destinations: &v1alpha1.Destinations{Alternates: []string{"slack.a", "slack.b"}}},
+			wantErr: `spec.destinations.alternates: "slack.a" and "slack.b" are both alternates of "slack"`,
+		},
+		{
 			name:    "oversized command",
 			spec:    &v1alpha1.TaskSpec{Command: []string{"sh", "-c", strings.Repeat("z", v1alpha1.MaxEnvValueSize)}},
 			wantErr: "task: encoded launch configuration",
@@ -630,6 +649,7 @@ func TestTask_Destinations_YAML(t *testing.T) {
 		{"spec: {image: alpine}\n", false},
 		{"spec: {image: alpine, destinations: {}}\n", true},
 		{"spec: {image: alpine, destinations: {deny: [github]}}\n", true},
+		{"spec: {image: alpine, destinations: {alternates: [slack.v3-monitor]}}\n", true},
 	} {
 		var task v1alpha1.Task
 		if err := yaml.Unmarshal([]byte(tc.yaml), &task); err != nil {

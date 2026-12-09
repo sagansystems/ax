@@ -141,8 +141,8 @@ func (s *suiteEnv) suspendResume(t *testing.T, ns, task string) {
 
 // TestE2E_GatewayUpdateAppliedToTasks verifies that updating a Gateway changes
 // the rules of a running task that binds it within atenet-egress's policy
-// cache window, without a suspend, and that a suspended task gets the new
-// rules when it resumes.
+// cache window, without a suspend, and that a suspended task's actor gets the
+// new rules while it is suspended, so however it is resumed it has them.
 func TestE2E_GatewayUpdateAppliedToTasks(t *testing.T) {
 	ns := defaultAtespace
 	gw := uniqueName("gw-update")
@@ -168,6 +168,18 @@ func TestE2E_GatewayUpdateAppliedToTasks(t *testing.T) {
 	applyGatewayHosts(t, ns, gw, hostB)
 	expectBecomesUnreachable(t, ns, running, a)
 	expectReachable(t, ns, running, b, policyCacheWait)
+
+	policy, err := env.SubstrateClient.GetActorEgressPolicy(t.Context(), ns, parked)
+	if err != nil {
+		t.Fatalf("GetActorEgressPolicy(%s): %v", parked, err)
+	}
+	var hosts []string
+	for _, rule := range policy.GetRules() {
+		hosts = append(hosts, rule.GetHttps().GetHostnames()...)
+	}
+	if len(hosts) != 1 || hosts[0] != hostB {
+		t.Errorf("suspended task's egress policy allows %v, want only %s", hosts, hostB)
+	}
 
 	env.mustRunAX(t, ns, "resume", "task", parked)
 	expectReachable(t, ns, parked, b, resumeSettleWait)

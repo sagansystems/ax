@@ -121,9 +121,11 @@ instead. No mocking library is in `go.mod`.
   actor. Substrate validates the rules when they are copied, and `bindGateway`
   fails when Substrate refuses them. Fork: every `Resume` re-applies the
   Gateway's current rules (`rebindGateway`), and `UpdateGateway` pushes them
-  to bound actors that are `RUNNING` or `RESUMING`
-  (`applyGatewayToRunningTasks` in `internal/server/gateway.go`, waiting at
-  most `Options.GatewayTaskLockTimeout` for each task's lock). Both go through
+  to every bound actor whatever its state, because `atenet-router` resumes a
+  suspended actor without AX (`applyGatewayToTasks` in
+  `internal/server/gateway.go`: 8 tasks at a time, at most
+  `Options.GatewayTaskLockTimeout` per task lock, previous Gateway restored
+  when Substrate answers `InvalidArgument`). Both go through
   `ReplaceActorEgressPolicy`, which updates with the policy's uid and version
   as preconditions and skips an actor whose rules already match. `ResumeTask` treats a deleted Workspace
   as none, and fails before it touches the actor when the store cannot read

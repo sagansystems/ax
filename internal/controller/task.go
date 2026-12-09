@@ -260,9 +260,10 @@ func (m *TaskManager) rebindGateway(ctx context.Context, task *v1alpha1.Task) er
 	return nil
 }
 
-// ApplyGatewayIfRunning gives a running or resuming actor gw's rules and
-// reports whether it did; other actors get them on their next Resume.
-func (m *TaskManager) ApplyGatewayIfRunning(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
+// ApplyGateway gives the task's actor gw's rules, whatever its state, and
+// reports whether the actor exists. A suspended actor needs them too: the
+// atenet router resumes it without going through Resume.
+func (m *TaskManager) ApplyGateway(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
 	actor, err := m.client.GetActor(ctx, atespace, taskName)
 	if status.Code(err) == codes.NotFound {
 		return false, nil
@@ -270,9 +271,7 @@ func (m *TaskManager) ApplyGatewayIfRunning(ctx context.Context, atespace, taskN
 	if err != nil {
 		return false, fmt.Errorf("getting actor: %w", err)
 	}
-	switch actor.GetStatus().GetState() {
-	case ateapipb.ActorState_ACTOR_STATE_RUNNING, ateapipb.ActorState_ACTOR_STATE_RESUMING:
-	default:
+	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_DELETING {
 		return false, nil
 	}
 	if err := m.client.ReplaceActorEgressPolicy(ctx, atespace, taskName, gw.GetSpec().GetEgress()); err != nil {

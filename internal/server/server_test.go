@@ -844,6 +844,58 @@ func TestServer_UpdateGatewayAppliesToRunningTasks(t *testing.T) {
 	}
 }
 
+// UpdateGateway does not wait indefinitely for a task whose lock is held, such
+// as by a slow Resume: it reports that task and still updates the others.
+func TestServer_UpdateGatewayBoundsTaskLockWait(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.NewStore()
+	sub := substratetest.NewServer(t)
+	tm := newTestTaskManager(sub)
+	tm.GatewayStore = mem
+	locker := lock.NewMemoryLocker()
+	srv := server.NewServer(mem, tm, server.Options{Locker: locker, GatewayTaskLockTimeout: 50 * time.Millisecond})
+
+	gateway := func(hostname string) *v1alpha1.Gateway {
+		return &v1alpha1.Gateway{
+			Metadata: &v1alpha1.ObjectMeta{Name: "gw"},
+			Spec: &v1alpha1.GatewaySpec{Egress: []*ateapipb.EgressRule{{
+				Https: &ateapipb.HttpsRule{Hostnames: []string{hostname}},
+			}}},
+		}
+	}
+	if _, err := srv.CreateGateway(ctx, &v1alpha1.CreateGatewayRequest{Gateway: gateway("a.example.com")}); err != nil {
+		t.Fatalf("CreateGateway: %v", err)
+	}
+	for _, name := range []string{"busy", "free"} {
+		if _, err := srv.CreateTask(ctx, &v1alpha1.CreateTaskRequest{Task: &v1alpha1.Task{
+			Metadata: &v1alpha1.ObjectMeta{Name: name},
+			Spec:     &v1alpha1.TaskSpec{Profile: &v1alpha1.Profile{Image: "alpine"}, Gateway: &v1alpha1.GatewayRef{Name: "gw"}},
+		}}); err != nil {
+			t.Fatalf("CreateTask(%s): %v", name, err)
+		}
+		if _, err := srv.ResumeTask(ctx, &v1alpha1.ResumeTaskRequest{Name: name}); err != nil {
+			t.Fatalf("ResumeTask(%s): %v", name, err)
+		}
+	}
+
+	unlock, err := locker.Lock(ctx, "task", "default", "busy")
+	if err != nil {
+		t.Fatalf("Lock: %v", err)
+	}
+	defer unlock()
+
+	_, err = srv.UpdateGateway(ctx, &v1alpha1.UpdateGatewayRequest{Gateway: gateway("b.example.com")})
+	if msg := status.Convert(err).Message(); status.Code(err) != codes.Unavailable || !strings.Contains(msg, `task "busy"`) || !strings.Contains(msg, "task's lock") {
+		t.Fatalf("UpdateGateway with busy locked = %v, want Unavailable naming busy's lock", err)
+	}
+	for task, want := range map[string]string{"busy": "a.example.com", "free": "b.example.com"} {
+		policy, _ := sub.EgressPolicy("default", task)
+		if got := policy.GetRules()[0].GetHttps().GetHostnames()[0]; got != want {
+			t.Errorf("%s allows %q, want %q", task, got, want)
+		}
+	}
+}
+
 // A suspend or resume fails when the task's actor no longer exists on
 // Substrate, and does not create another one.
 func TestServer_SuspendAndResumeTask_ActorGone(t *testing.T) {

@@ -148,9 +148,11 @@ func (s *Server) applyGatewayToRunningTasks(ctx context.Context, gw *v1alpha1.Ga
 }
 
 func (s *Server) applyGatewayToTask(ctx context.Context, atespace, taskName string, gw *v1alpha1.Gateway) (bool, error) {
-	unlock, err := s.locker.Lock(ctx, "task", atespace, taskName)
+	lockCtx, cancel := context.WithTimeout(ctx, s.gatewayTaskLockTimeout)
+	defer cancel()
+	unlock, err := s.locker.Lock(lockCtx, "task", atespace, taskName)
 	if err != nil {
-		return false, fmt.Errorf("locking task: %w", err)
+		return false, fmt.Errorf("waiting for the task's lock: %w", err)
 	}
 	defer unlock()
 	return s.taskManager.ApplyGatewayIfRunning(ctx, atespace, taskName, gw)

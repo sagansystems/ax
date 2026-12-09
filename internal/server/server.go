@@ -15,6 +15,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -57,9 +58,17 @@ type Options struct {
 	Ready func(context.Context) error
 	// ReadyTimeout bounds each Ready call. It defaults to 1 second, kubelet's default probe timeout.
 	ReadyTimeout time.Duration
+	// GatewayTaskLockTimeout bounds how long UpdateGateway waits for each bound
+	// task's lock, which a Resume holds while the task's workspace is set up.
+	// A task whose lock it cannot take in time is reported as failed. It
+	// defaults to 10 seconds.
+	GatewayTaskLockTimeout time.Duration
 }
 
-const defaultReadyTimeout = time.Second
+const (
+	defaultReadyTimeout           = time.Second
+	defaultGatewayTaskLockTimeout = 10 * time.Second
+)
 
 // Server provides the gRPC API for AX.
 type Server struct {
@@ -74,6 +83,8 @@ type Server struct {
 	grpcServer   *grpc.Server
 	ready        func(context.Context) error
 	readyTimeout time.Duration
+	// gatewayTaskLockTimeout is Options.GatewayTaskLockTimeout.
+	gatewayTaskLockTimeout time.Duration
 }
 
 // NewServer creates a new AX API server.
@@ -101,6 +112,7 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 	if readyTimeout <= 0 {
 		readyTimeout = defaultReadyTimeout
 	}
+	gatewayTaskLockTimeout := cmp.Or(opt.GatewayTaskLockTimeout, defaultGatewayTaskLockTimeout)
 
 	srv := &Server{
 		store:        s,
@@ -110,6 +122,8 @@ func NewServer(s store.Store, taskManager *controller.TaskManager, opts ...Optio
 		substrate:    taskManager.Client(),
 		ready:        opt.Ready,
 		readyTimeout: readyTimeout,
+
+		gatewayTaskLockTimeout: gatewayTaskLockTimeout,
 	}
 	srv.grpcServer = grpc.NewServer(grpc.StatsHandler(telemetry.ServerStatsHandler(func() map[string]grpc.ServiceInfo {
 		return srv.grpcServer.GetServiceInfo()

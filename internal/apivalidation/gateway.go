@@ -93,8 +93,6 @@ func egressRuleFields(rule *ateapipb.EgressRule) (kind string, hostnames []strin
 // deniedEgressHostname returns why a hostname is not allowed, or "" if it is.
 func deniedEgressHostname(name string) string {
 	switch {
-	case name == "*":
-		return "it matches every host, including hosts inside the cluster"
 	case isIPAddress(name):
 		return "IP addresses cannot be used, name the host instead"
 	case name == "localhost" || strings.HasSuffix(name, ".localhost"):
